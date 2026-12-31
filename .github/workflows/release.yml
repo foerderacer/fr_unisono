@@ -90,9 +90,18 @@ jobs:
       - name: Verify Rust tests before packaging
         run: cargo test --workspace
 
+      - name: Detect Apple signing configuration
+        id: apple_signing
+        shell: bash
+        env:
+          HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+        run: echo "enabled=$HAS_APPLE_CERTIFICATE" >> "$GITHUB_OUTPUT"
+
       # Publishes a draft GitHub Release (D2: human writes release notes & publishes
       # the draft after QA, which triggers finalize-release again to sync notes into latest.json).
-      - name: Build & release Tauri installers
+      # Tauri checks whether APPLE_* variables are defined, so the unsigned build must not receive them as empty strings.
+      - name: Build & release Tauri installers (signed)
+        if: matrix.platform == 'macos-latest' && steps.apple_signing.outputs.enabled == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -100,13 +109,31 @@ jobs:
           FR_UPDATER_PUBKEY: ${{ vars.FR_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Optional Apple Developer ID signing & notarization secrets (macOS — best-effort unsigned when unset)
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: "FR Unisono v__VERSION__"
+          releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS universal (.dmg) release."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: ${{ vars.FR_UPDATER_PUBKEY != '' }}
+          args: ${{ matrix.args }} ${{ vars.FR_UPDATER_PUBKEY != '' && '--config src-tauri/tauri.updater.conf.json' || '' }}
+
+      - name: Build & release Tauri installers (unsigned)
+        if: matrix.platform != 'macos-latest' || steps.apple_signing.outputs.enabled != 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FR_DEFAULT_NEXTCLOUD_URL: ${{ vars.FR_DEFAULT_NEXTCLOUD_URL }}
+          FR_UPDATER_PUBKEY: ${{ vars.FR_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
