@@ -108,14 +108,14 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          projectPath: apps/desktop/src-tauri
+          projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "FR Unisono v__VERSION__"
           releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS universal (.dmg) release."
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ vars.FR_UPDATER_PUBKEY != '' }}
-          args: ${{ matrix.args }} ${{ vars.FR_UPDATER_PUBKEY != '' && '--config tauri.updater.conf.json' || '' }}
+          args: ${{ matrix.args }} ${{ vars.FR_UPDATER_PUBKEY != '' && '--config src-tauri/tauri.updater.conf.json' || '' }}
 
   finalize-release:
     name: Verify & Merge Updater Manifest
