@@ -473,6 +473,7 @@ impl FinanceLedger {
                 Ok(())
             }
             MailAction::Disconnect => {
+                let _jev_guard = JEV_REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
                 if let Some((login, _)) = self.connection(scope, false)? {
                     let _ = keyring::Entry::new(LEGACY_FINANCE_SERVICE, &login.key(scope))
@@ -603,9 +604,15 @@ impl FinanceLedger {
         }
         let now = Utc::now();
         tx.execute(
-            "INSERT OR REPLACE INTO finance_mail
+            "INSERT INTO finance_mail
             (scope,server,username,cursor,more,last_check,next_check)
-            VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            VALUES (?1,?2,?3,?4,?5,?6,?7)
+            ON CONFLICT(scope) DO UPDATE SET
+              server=excluded.server, username=excluded.username,
+              cursor=excluded.cursor, more=excluded.more,
+              last_check=excluded.last_check,
+              next_check=CASE WHEN finance_mail.next_check < 0 THEN -1 ELSE excluded.next_check END,
+              problem=CASE WHEN finance_mail.next_check < 0 THEN finance_mail.problem ELSE NULL END",
             params![
                 scope,
                 login.server,

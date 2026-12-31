@@ -56,7 +56,7 @@ impl FinanceLedger {
             if self.auth_paused(scope)? {
                 break;
             }
-            if self.recall_one(scope, &login, item) {
+            if self.recall_one(scope, item, |id| exchange::attachment(&login, id)) {
                 promoted += 1;
             }
         }
@@ -136,14 +136,17 @@ impl FinanceLedger {
             .map_err(sqlite_err)
     }
 
-    fn recall_one(&self, scope: &str, login: &MailLogin, item: Staged) -> bool {
+    fn recall_one<F>(&self, scope: &str, item: Staged, fetch: F) -> bool
+    where
+        F: Fn(&str) -> std::result::Result<Vec<u8>, &'static str>,
+    {
         let attachments: Vec<Attachment> =
             serde_json::from_str(&item.attachments_json).unwrap_or_default();
         let mut promoted = false;
         let mut retry_later = false;
         let candidates = supported_attachments(&attachments);
         for att in candidates.iter() {
-            match exchange::attachment(login, &att.id) {
+            match fetch(&att.id) {
                 Ok(bytes) => {
                     let (fields, document_text) = document::parse_attachment(
                         &att.name,
@@ -175,14 +178,17 @@ impl FinanceLedger {
                 Err(problem) => {
                     if problem == exchange::AUTH {
                         self.pause_on_auth(scope, exchange::AUTH);
+                        retry_later = true;
+                        break;
                     }
+                    // A permanently unreadable or oversized first attachment must
+                    // not hide a healthy later invoice; keep inspecting other files.
                     retry_later = true;
-                    break;
                 }
             }
         }
         // Messages staged on body clues alone must be checked even without a document.
-        if !promoted && !retry_later && candidates.is_empty() && !item.body.trim().is_empty() {
+        if !promoted && !retry_later && !item.body.trim().is_empty() {
             let (fields, document_text) =
                 document::from_email(&item.body, &item.sender, &item.subject);
             if should_promote(
@@ -374,7 +380,7 @@ impl FinanceLedger {
                         scope,
                         &item.id,
                         AnalysisRecord {
-                            state: "failed",
+                            state: "done",
                             analysis: &analysis,
                             fingerprint: None,
                             attachment_path: None,
@@ -721,13 +727,11 @@ fn should_promote(
         || fields.gross_cents.is_some()
         || fields.iban.is_some()
         || fields.recipient.is_some();
-    let Some(key) = jev_api_key(scope).ok().flatten().filter(|_| financial_clue) else {
-        // Without Jev, concrete financial clues go to the review queue rather
-        // than being silently discarded.
+    let state = jev::state_text(fields, subject, sender, body, document_text);
+    let Some(result) = super::classify_with_consent(scope, |key| jev::classify(&state, key)) else {
         return Ok(financial_clue && (fields.gross_cents.is_some() || fields.iban.is_some()));
     };
-    let state = jev::state_text(fields, subject, sender, body, document_text);
-    let verdict = jev::classify(&state, &key).map_err(|_| ())?;
+    let verdict = result.map_err(|_| ())?;
     Ok(verdict.kind == DocumentKind::Invoice && verdict.probability >= 0.8)
 }
 
@@ -1069,6 +1073,85 @@ mod tests {
         assert!(decision::assess(&fields, &base).auto_add);
         fields.iban = Some(old_iban.into());
         assert!(!decision::assess(&fields, &base).auto_add);
+    }
+
+    #[test]
+    fn migration_handles_canonical_windows_cache_paths_and_retries_copy_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_dir = dir.path().join("legacy");
+        let legacy_data = legacy_dir.join("data");
+        let legacy_cache = legacy_data.join("invoice_attachments");
+        let canonical_data = dir.path().join("canonical");
+        let canonical_db = canonical_data.join("finance.sqlite");
+        std::fs::create_dir_all(&legacy_cache).unwrap();
+        let stored =
+            save_original(&legacy_cache, "c1", "invoice.pdf", b"%PDF-1.4 invoice").unwrap();
+        let legacy_db = legacy_data.join("finance.sqlite");
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE finance_candidates (id TEXT PRIMARY KEY, attachment_path TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO finance_candidates VALUES ('c1', ?1)",
+            [stored.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        drop(conn);
+        // Remove the original so the first migration fails before publishing the DB.
+        std::fs::remove_file(&stored).unwrap();
+        assert!(FinanceLedger::migrate_legacy_from(&legacy_db, &canonical_db).is_err());
+        assert!(!canonical_db.exists());
+        std::fs::write(&stored, b"%PDF-1.4 invoice").unwrap();
+        FinanceLedger::migrate_legacy_from(&legacy_db, &canonical_db).unwrap();
+        let conn = rusqlite::Connection::open(&canonical_db).unwrap();
+        let path: String = conn
+            .query_row("SELECT attachment_path FROM finance_candidates", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(path.contains("invoice_attachments"));
+        assert_eq!(
+            read_in_cache(&canonical_data.join("invoice_attachments"), &path).unwrap(),
+            b"%PDF-1.4 invoice"
+        );
+    }
+
+    #[test]
+    fn recall_continues_past_a_failing_attachment_to_a_later_invoice() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+        let attachments: Vec<Attachment> = (0..7)
+            .map(|i| Attachment {
+                id: format!("att-{i}"),
+                name: format!("doc-{i}.pdf"),
+                content_type: "application/pdf".into(),
+            })
+            .collect();
+        let item = Staged {
+            id: "s1".into(),
+            mailbox: "box".into(),
+            message_id: "m1".into(),
+            sender: "vendor@example.org".into(),
+            subject: "Unterlagen".into(),
+            received: "2026-01-01".into(),
+            body: String::new(),
+            attachments_json: serde_json::to_string(&attachments).unwrap(),
+        };
+        let invoice = b"Rechnungsadresse: F\xF6rdeRacer
+Rechnungsnummer: RE-77
+Gesamtbetrag: 119.00 EUR";
+        let promoted = ledger.recall_one("a", item,
+            |id| {
+                if id == "att-6" {
+                    Ok(invoice.to_vec())
+                } else {
+                    Err("The mailbox response was too large to process. The last completed batch is saved.")
+                }
+            },
+        );
+        assert!(promoted);
+        assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
     }
 
     #[test]

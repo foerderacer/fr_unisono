@@ -369,3 +369,97 @@ fn sender_examples_require_consensus_and_never_hide_messages() {
     );
     assert_eq!(queue().len(), 10);
 }
+
+#[test]
+fn manual_acceptance_rejects_the_same_attachment_under_a_different_subject() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    let mut batch = page();
+    batch.messages = (0..2)
+        .map(|i| Message {
+            id: format!("scan-{i}"),
+            subject: if i == 0 {
+                "Unterlagen".into()
+            } else {
+                "Fwd: Unterlagen".into()
+            },
+            body: "Anbei die Rechnung.".into(),
+            ..Default::default()
+        })
+        .collect();
+    ledger.save_page("a", &login(), batch).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    for candidate in &review.candidates {
+        ledger.store_analysis(
+            "a",
+            &candidate.id,
+            super::analysis::AnalysisRecord {
+                state: "done",
+                analysis: &super::StoredAnalysis {
+                    score: 40,
+                    checks: Vec::new(),
+                    summary: "Review required".into(),
+                    auto_add: false,
+                    fields: InvoiceFields {
+                        vendor: Some("Example GmbH".into()),
+                        ..Default::default()
+                    },
+                },
+                fingerprint: Some("same-document-fingerprint"),
+                attachment_path: None,
+                attachment_name: None,
+            },
+        );
+    }
+    let input = UpsertFinanceEntryRequest {
+        id: None,
+        kind: FinanceEntryKind::Invoice,
+        vendor: "Example GmbH".into(),
+        description: "Unterlagen".into(),
+        category: "General".into(),
+        amount_cents: 11900,
+        currency: "EUR".into(),
+        entry_date: "2026-01-01".into(),
+        status: FinanceEntryStatus::Pending,
+        cloud_file_path: None,
+    };
+    ledger
+        .accept_invoice("a", &review.candidates[0].id, input.clone())
+        .unwrap();
+    assert!(
+        ledger
+            .accept_invoice("a", &review.candidates[1].id, input)
+            .is_err()
+    );
+    assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+}
+
+#[test]
+fn save_page_preserves_an_active_auth_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    {
+        let db = ledger.conn.lock().unwrap();
+        db.execute(
+            "INSERT INTO finance_mail (scope,server,username,cursor,more,next_check,problem)
+             VALUES ('a','https://mail.example.org','team','old',0,-1,'paused')",
+            [],
+        )
+        .unwrap();
+    }
+    let mut batch = page();
+    batch.more = false;
+    ledger.save_page("a", &login(), batch).unwrap();
+    let (next_check, problem): (i64, Option<String>) = ledger
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT next_check,problem FROM finance_mail WHERE scope='a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(next_check, -1);
+    assert!(problem.is_some_and(|p| p.contains("paused")));
+}

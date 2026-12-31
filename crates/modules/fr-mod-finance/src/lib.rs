@@ -233,9 +233,15 @@ impl FinanceLedger {
                 .map_err(sqlite_err)?;
             std::fs::create_dir_all(&to)?;
             for old_path in paths {
-                let relative = Path::new(&old_path).strip_prefix(&from).map_err(|_| {
-                    FrError::Other(format!("unexpected legacy attachment path: {old_path}"))
-                })?;
+                // Cache writer stores canonicalized Windows paths with the \\?\ prefix.
+                let cleaned = old_path.trim_start_matches(r"\\?\");
+                let from_canonical = std::fs::canonicalize(&from).unwrap_or_else(|_| from.clone());
+                let relative = Path::new(cleaned)
+                    .strip_prefix(&from)
+                    .or_else(|_| Path::new(cleaned).strip_prefix(&from_canonical))
+                    .map_err(|_| {
+                        FrError::Other(format!("unexpected legacy attachment path: {old_path}"))
+                    })?;
                 let new_path = to.join(relative);
                 std::fs::copy(&old_path, &new_path)?;
                 let updated = dst
@@ -441,6 +447,33 @@ impl FinanceLedger {
                 .optional()
                 .map_err(sqlite_err)?
                 .flatten();
+            // Also reject the exact same document saved under a different subject
+            // when no invoice number could be extracted.
+            let fingerprint: Option<String> = transaction
+                .query_row(
+                    "SELECT fingerprint FROM finance_candidates WHERE id=?1 AND scope=?2",
+                    params![candidate, account_scope],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .flatten();
+            if let Some(fp) = &fingerprint {
+                let existing: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM finance_candidates c
+                         JOIN finance_entries e ON e.id=c.decision AND e.account_scope=?1
+                         WHERE c.scope=?1 AND c.fingerprint=?2 AND c.id!=?3",
+                        params![account_scope, fp, candidate],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if existing > 0 {
+                    return Err(FrError::InvalidInput(
+                        "This document is already in the ledger.".into(),
+                    ));
+                }
+            }
             let number = description
                 .split("Invoice ")
                 .nth(1)
