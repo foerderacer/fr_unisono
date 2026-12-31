@@ -36,7 +36,7 @@ describe("ModuleRail feedback popover", () => {
     container.remove();
   });
 
-  it("opens the feedback popover and triggers Report a Bug and Request a Feature", () => {
+  it("opens the feedback popover, focuses the first action, and triggers Report a Bug and Request a Feature", () => {
     const onReportBug = vi.fn();
     const onRequestFeature = vi.fn();
 
@@ -77,6 +77,7 @@ describe("ModuleRail feedback popover", () => {
       (btn) => btn.textContent?.includes("Report a Bug"),
     );
     expect(bugBtn).toBeDefined();
+    expect(document.activeElement).toBe(bugBtn);
 
     act(() => {
       bugBtn?.click();
@@ -110,7 +111,7 @@ describe("ModuleRail feedback popover", () => {
     ).toBeNull();
   });
 
-  it("closes the feedback popover on Escape and stays mutually exclusive with connection status", () => {
+  it("restores focus on Escape, dismisses on outside mousedown, and stays mutually exclusive with connection status", () => {
     act(() => {
       root.render(
         <ModuleRail
@@ -159,10 +160,32 @@ describe("ModuleRail feedback popover", () => {
       ),
     ).not.toBeNull();
 
-    // Pressing Escape closes feedback popover
+    // Pressing Escape closes feedback popover and restores focus to trigger
     act(() => {
       window.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(
+      container.querySelector(
+        '[role="dialog"][aria-label="Feedback and bug reports"]',
+      ),
+    ).toBeNull();
+    expect(document.activeElement).toBe(feedbackTrigger);
+
+    // Re-open and dismiss via outside mousedown
+    act(() => {
+      feedbackTrigger?.click();
+    });
+    expect(
+      container.querySelector(
+        '[role="dialog"][aria-label="Feedback and bug reports"]',
+      ),
+    ).not.toBeNull();
+
+    act(() => {
+      document.body.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true }),
       );
     });
     expect(

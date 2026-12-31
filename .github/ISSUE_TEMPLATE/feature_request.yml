@@ -13,7 +13,7 @@ body:
     attributes:
       label: What problem or workflow would this help with?
       description: Describe the task you're trying to accomplish or what feels slow/missing today.
-      placeholder: Example: Every week I have to manually...
+      placeholder: "Example: Every week I have to manually..."
     validations:
       required: true
 
@@ -22,7 +22,7 @@ body:
     attributes:
       label: What would you like to happen?
       description: Describe your ideal solution or improvement.
-      placeholder: Example: Add a button that automatically...
+      placeholder: "Example: Add a button that automatically..."
     validations:
       required: true
 

@@ -1,6 +1,6 @@
-import { openExternalUrl } from "./workspaceClient";
+import { GITHUB_REPO_URL, openExternalUrl } from "./workspaceClient";
 
-export const GITHUB_REPO_URL = "https://github.com/foerderacer/fr_unisono";
+export { GITHUB_REPO_URL };
 export const GITHUB_ISSUES_NEW_URL = `${GITHUB_REPO_URL}/issues/new`;
 
 export type FeedbackArea =
@@ -39,7 +39,8 @@ export function resolveFeedbackArea(activeNav?: string): FeedbackArea {
 export function formatAppVersion(version: string): string {
   const trimmed = version.trim();
   if (!trimmed) return "";
-  return trimmed.startsWith("v") ? trimmed : `v${trimmed}`;
+  const normalized = trimmed.replace(/^v+/i, "");
+  return normalized ? `v${normalized}` : "";
 }
 
 export function buildBugReportUrl(context: FeedbackContext): string {

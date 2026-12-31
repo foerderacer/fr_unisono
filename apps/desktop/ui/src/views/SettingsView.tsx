@@ -117,6 +117,9 @@ export function SettingsView({
   const [updateResult, setUpdateResult] =
     useState<AppUpdateCheckResult_Serialize | null>(null);
   const [updateError, setUpdateError] = useState<UserFacingError | null>(null);
+  const [feedbackError, setFeedbackError] = useState<UserFacingError | null>(
+    null,
+  );
 
   // Docs & Markdown preferences
   const [docsViewMode, setDocsViewMode] = useState(
@@ -1024,13 +1027,14 @@ export function SettingsView({
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setFeedbackError(null);
                     void openBugReport({
                       appVersion: overview.appVersion,
                       platform: overview.platform,
                       activeNav: "settings",
-                    }).catch((err) => setUpdateError(toUserFacingError(err)))
-                  }
+                    }).catch((err) => setFeedbackError(toUserFacingError(err)));
+                  }}
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Bug className="h-3.5 w-3.5 text-[var(--status-danger-text)]" strokeWidth={1.5} />
@@ -1039,13 +1043,14 @@ export function SettingsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setFeedbackError(null);
                     void openFeatureRequest({
                       appVersion: overview.appVersion,
                       platform: overview.platform,
                       activeNav: "settings",
-                    }).catch((err) => setUpdateError(toUserFacingError(err)))
-                  }
+                    }).catch((err) => setFeedbackError(toUserFacingError(err)));
+                  }}
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Lightbulb className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
@@ -1054,6 +1059,15 @@ export function SettingsView({
                 </button>
               </div>
             </div>
+
+            {feedbackError && (
+              <div className="mt-3">
+                <ErrorBanner
+                  error={feedbackError}
+                  onDismiss={() => setFeedbackError(null)}
+                />
+              </div>
+            )}
           </section>
         </form>
     </WorkspaceLayout>

@@ -13,7 +13,7 @@ body:
     attributes:
       label: What happened?
       description: Describe what went wrong in your own words.
-      placeholder: Example: When I clicked Export in Docs, nothing happened...
+      placeholder: "Example: When I clicked Export in Docs, nothing happened..."
     validations:
       required: true
 
@@ -33,7 +33,7 @@ body:
     id: expected
     attributes:
       label: What did you expect to happen?
-      placeholder: Example: The file should have been saved to my folder.
+      placeholder: "Example: The file should have been saved to my folder."
     validations:
       required: false
 
