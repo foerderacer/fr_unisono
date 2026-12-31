@@ -235,6 +235,15 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
+    if columns.iter().any(|c| c == "entry_id") {
+        conn.execute(
+            "UPDATE finance_candidates SET entry_id=decision
+             WHERE entry_id IS NULL AND length(decision)=36
+               AND decision GLOB '????????-????-????-????-????????????'",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
     if !staging_columns.iter().any(|c| c == "next_try") {
         conn.execute(
             "ALTER TABLE finance_mail_staging ADD COLUMN next_try INTEGER",
@@ -537,7 +546,7 @@ impl FinanceLedger {
             exchange::read(&login, &cursor)
         })();
         match result {
-            Ok(page) => self.save_page(scope, &login, page, false),
+            Ok(page) => self.save_page(scope, &login, page, manual),
             Err(problem) => {
                 // Don't keep retrying invalid credentials and lock out the team.
                 let next = if matches!(problem, exchange::AUTH | KEY_ERROR) {
@@ -638,7 +647,8 @@ impl FinanceLedger {
               last_check=excluded.last_check,
               next_check=CASE WHEN ?8=1 OR finance_mail.next_check >= 0
                               THEN excluded.next_check ELSE -1 END,
-              problem=CASE WHEN ?8=1 THEN NULL ELSE finance_mail.problem END",
+              problem=CASE WHEN ?8=0 AND finance_mail.next_check < 0
+                           THEN finance_mail.problem ELSE NULL END",
             params![
                 scope,
                 login.server,

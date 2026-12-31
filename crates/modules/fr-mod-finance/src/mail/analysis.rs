@@ -173,7 +173,6 @@ impl FinanceLedger {
                         Ok(false) => (),
                         Err(()) => {
                             retry_later = true;
-                            break;
                         }
                     }
                 }
@@ -193,18 +192,20 @@ impl FinanceLedger {
         if !promoted && !retry_later && !item.body.trim().is_empty() {
             let (fields, document_text) =
                 document::from_email(&item.body, &item.sender, &item.subject);
-            if should_promote(
+            match should_promote(
                 &fields,
                 &item.subject,
                 &item.sender,
                 &item.body,
                 &document_text,
                 scope,
-            )
-            .unwrap_or(false)
-            {
-                promoted = self.promote_staged(scope, &item, "", false);
-                retry_later = false;
+            ) {
+                Ok(true) => {
+                    promoted = self.promote_staged(scope, &item, "", false);
+                    retry_later = false;
+                }
+                Err(()) => retry_later = true,
+                Ok(false) => (),
             }
         }
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());

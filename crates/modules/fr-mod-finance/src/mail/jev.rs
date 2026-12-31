@@ -184,7 +184,7 @@ pub(super) fn state_text(
     document_text: &str,
 ) -> String {
     let summary = json!({
-        "email": { "subject": redact_ibans(subject), "sender": sender, "message": limit(&redact_ibans(body), 3000) },
+        "email": { "subject": subject, "sender": sender, "message": limit(body, 3000) },
         "extracted": {
             "documentKind": fields.kind,
             "structured": fields.structured,
@@ -198,9 +198,9 @@ pub(super) fn state_text(
             "issueDate": fields.issue_date,
             "dueDate": fields.due_date,
         },
-        "documentText": limit(&redact_ibans(document_text), 10_000),
+        "documentText": limit(document_text, 10_000),
     });
-    summary.to_string()
+    redact_ibans(&summary.to_string())
 }
 
 fn limit(text: &str, max: usize) -> String {
@@ -210,7 +210,7 @@ fn limit(text: &str, max: usize) -> String {
 /// Jev classifies document type and recipient only; strip bank account numbers.
 fn redact_ibans(text: &str) -> String {
     let Ok(re) =
-        regex::Regex::new(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
+        regex::Regex::new(r"(?i)\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
     else {
         return text.to_owned();
     };
@@ -246,11 +246,32 @@ mod tests {
             &super::super::document::InvoiceFields::default(),
             "Rechnung",
             "vendor@example.org",
-            "IBAN DE89 3704 0044 0532 0130 00",
+            "IBAN de89 3704 0044 0532 0130 00",
             "Zahlung auf DE89370400440532013000",
         );
-        assert!(!state.contains("DE89370400440532013000"));
+        assert!(
+            !state
+                .to_ascii_lowercase()
+                .contains("de89370400440532013000")
+        );
         assert!(state.contains("[IBAN]"));
+
+        let fields = super::super::document::InvoiceFields {
+            vendor: Some("de89 3704 0044 0532 0130 00 GmbH".into()),
+            ..Default::default()
+        };
+        let state = state_text(
+            &fields,
+            "de89 3704 0044 0532 0130 00",
+            "de89 3704 0044 0532 0130 00",
+            "",
+            "",
+        );
+        assert!(
+            !state
+                .to_ascii_lowercase()
+                .contains("de89 3704 0044 0532 0130 00")
+        );
     }
 
     #[test]

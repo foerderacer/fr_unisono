@@ -470,16 +470,22 @@ fn from_xml(text: &str) -> InvoiceFields {
         })
         .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
         .collect();
-    f.currency_mismatch = amount_currencies
+    let declared = child_text(root, "InvoiceCurrencyCode")
+        .or_else(|| child_text(root, "DocumentCurrencyCode"))
+        .map(|c| c.to_ascii_uppercase());
+    let mut all_currencies = amount_currencies.clone();
+    if let Some(declared) = &declared {
+        all_currencies.push(declared.clone());
+    }
+    f.currency_mismatch = all_currencies
         .iter()
-        .any(|c| amount_currencies.first().is_some_and(|first| first != c));
-    if f.currency.is_none() {
-        f.currency = root
-            .descendants()
+        .any(|c| all_currencies.first().is_some_and(|first| first != c));
+    f.currency = declared.or(f.currency).or_else(|| {
+        root.descendants()
             .filter_map(|n| n.attribute("currencyID"))
             .next()
-            .map(str::to_owned);
-    }
+            .map(str::to_owned)
+    });
     f
 }
 
@@ -912,6 +918,16 @@ mod tests {
         assert_eq!(f.gross_cents, Some(23800));
         assert_eq!(f.issue_date.as_deref(), Some("2026-12-01"));
         assert_eq!(parse_cents("-12.50"), Some(-1250));
+
+        let conflicting = xml.replace("InvoiceCurrencyCode>EUR", "InvoiceCurrencyCode>USD");
+        let (f, _) = parse_attachment(
+            "xrechnung.xml",
+            "application/xml",
+            conflicting.as_bytes(),
+            "",
+            "",
+        );
+        assert!(f.currency_mismatch);
     }
 
     #[test]

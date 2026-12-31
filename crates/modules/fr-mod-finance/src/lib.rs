@@ -464,9 +464,20 @@ impl FinanceLedger {
                 let existing: i64 = transaction
                     .query_row(
                         "SELECT count(*) FROM finance_candidates c
-                         JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=?1
-                         WHERE c.scope=?1 AND c.fingerprint=?2 AND c.id!=?3",
-                        params![account_scope, fp, candidate],
+                         LEFT JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=?1
+                         WHERE c.scope=?1 AND c.fingerprint=?2 AND c.id!=?3
+                           AND (e.id IS NOT NULL OR (c.decision IN ('auto','entry')
+                             AND EXISTS (SELECT 1 FROM finance_entries e2
+                               WHERE e2.account_scope=?1 AND e2.kind='invoice'
+                                 AND e2.vendor=?4 AND e2.amount_cents=?5 AND e2.currency=?6)))",
+                        params![
+                            account_scope,
+                            fp,
+                            candidate,
+                            vendor,
+                            req.amount_cents,
+                            currency
+                        ],
                         |r| r.get(0),
                     )
                     .map_err(sqlite_err)?;

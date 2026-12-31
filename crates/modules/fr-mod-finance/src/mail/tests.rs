@@ -512,3 +512,52 @@ fn transient_scan_error_preserves_pause_and_explicit_check_clears_it() {
     assert!(next > 0);
     assert!(problem.is_none());
 }
+
+#[test]
+fn pre_upgrade_candidates_are_deduplicated_by_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    // Simulate a database created before entry_id existed.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE finance_entries (
+           id TEXT PRIMARY KEY, account_scope TEXT NOT NULL, kind TEXT NOT NULL,
+           vendor TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+           amount_cents INTEGER NOT NULL, currency TEXT NOT NULL, entry_date TEXT NOT NULL,
+           status TEXT NOT NULL, cloud_file_path TEXT, invoice_identity TEXT,
+           created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+         INSERT INTO finance_entries VALUES
+           ('e1','a','invoice','Example GmbH','First subject','General',11900,'EUR','2026-01-01','pending',NULL,NULL,'2026-01-01','2026-01-01');
+         CREATE TABLE finance_candidates (
+           id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+           message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+           received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
+           analysis_state TEXT, analysis_json TEXT, attachment_id TEXT,
+           attachment_name TEXT, attachment_path TEXT, fingerprint TEXT,
+           body TEXT, attachments_json TEXT, auto_added INTEGER NOT NULL DEFAULT 0,
+           invoice_identity TEXT);
+         INSERT INTO finance_candidates
+           (id,scope,mailbox,message_id,sender,subject,received,reason,decision,analysis_state,fingerprint)
+         VALUES
+           ('c1','a','box','m1','Example GmbH','First subject','2026-01-01','Attachment','auto','done','same-bytes'),
+           ('c2','a','box','m2','Example GmbH','Forwarded subject','2026-01-02','Attachment',NULL,'done','same-bytes');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let ledger = FinanceLedger::open(&path).unwrap();
+    let input = UpsertFinanceEntryRequest {
+        id: None,
+        kind: FinanceEntryKind::Invoice,
+        vendor: "Example GmbH".into(),
+        description: "Forwarded subject".into(),
+        category: "General".into(),
+        amount_cents: 11900,
+        currency: "EUR".into(),
+        entry_date: "2026-01-02".into(),
+        status: FinanceEntryStatus::Pending,
+        cloud_file_path: None,
+    };
+    assert!(ledger.accept_invoice("a", "c2", input).is_err());
+    assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+}
