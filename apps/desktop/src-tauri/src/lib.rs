@@ -63,6 +63,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync_workflows_from_nextcloud,
         commands::push_workflow_to_nextcloud,
         commands::list_finance_entries,
+        commands::finance_mail,
+        commands::finance_attachment_preview,
         commands::upsert_finance_entry,
         commands::delete_finance_entry,
         commands::get_finance_summary,
@@ -189,6 +191,47 @@ pub fn run() {
                         }
                         Err(err) => {
                             tracing::error!("Failed to start local MCP Server: {err}");
+                        }
+                    }
+                }
+            });
+
+            // Process at most one Inbox page per tick. Finance schedules the next
+            // check five minutes out once caught up, and pauses on login errors.
+            let mail_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let state = mail_handle.state::<AppState>();
+                    if let Ok(scope) = state.require_active_account_scope() {
+                        let ledger = state.finance_ledger.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || ledger.scan_inbox(&scope, false))
+                                .await;
+                        if !matches!(result, Ok(Ok(()))) {
+                            tracing::warn!("Could not update the Finance mail queue");
+                        }
+                    }
+                }
+            });
+
+            // Analyze a few Inbox candidates per tick: inspect attachments, ask Jev to classify,
+            // run local financial checks, and add high-confidence invoices as Pending.
+            let analysis_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let state = analysis_handle.state::<AppState>();
+                    if let Ok(scope) = state.require_active_account_scope() {
+                        let ledger = state.finance_ledger.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            // Recall net first, then normal analysis of queued/promoted candidates.
+                            let _ = ledger.recall_inbox(&scope, 4);
+                            ledger.analyze_inbox(&scope, 6)
+                        })
+                        .await;
+                        if !matches!(result, Ok(Ok(_))) {
+                            tracing::warn!("Could not analyze Finance invoice candidates");
                         }
                     }
                 }

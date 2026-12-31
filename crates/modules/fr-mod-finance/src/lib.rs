@@ -2,6 +2,8 @@
 //! invoices, receipts, and budgets linked to Nextcloud documents, RFC 4180 CSV export
 //! (with formula-injection neutralization), and `finance_*` MCP Server tools.
 
+pub mod mail;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -159,6 +161,8 @@ fn sqlite_err(err: rusqlite::Error) -> FrError {
 #[derive(Clone)]
 pub struct FinanceLedger {
     conn: Arc<Mutex<Connection>>,
+    mail_scan: Arc<Mutex<()>>,
+    analysis_scan: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for FinanceLedger {
@@ -206,8 +210,11 @@ impl FinanceLedger {
             ",
         )
         .map_err(sqlite_err)?;
+        mail::initialize(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            mail_scan: Arc::default(),
+            analysis_scan: Arc::default(),
         })
     }
 
@@ -263,6 +270,15 @@ impl FinanceLedger {
         account_scope: &str,
         req: UpsertFinanceEntryRequest,
     ) -> Result<FinanceEntry> {
+        self.save_entry(account_scope, req, None)
+    }
+
+    fn save_entry(
+        &self,
+        account_scope: &str,
+        req: UpsertFinanceEntryRequest,
+        candidate: Option<&str>,
+    ) -> Result<FinanceEntry> {
         let vendor = req.vendor.trim().to_owned();
         if vendor.is_empty() || vendor.chars().count() > MAX_VENDOR_LEN {
             return Err(FrError::InvalidInput(format!(
@@ -314,11 +330,15 @@ impl FinanceLedger {
             )));
         }
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let created_raw: Option<String> = conn
+        let transaction = conn.transaction().map_err(sqlite_err)?;
+        if let Some(candidate) = candidate {
+            mail::resolve(&transaction, account_scope, candidate, &id)?;
+        }
+        let created_raw: Option<String> = transaction
             .query_row(
                 "INSERT INTO finance_entries
                  (id, account_scope, kind, vendor, description, category, amount_cents, currency,
@@ -362,6 +382,7 @@ impl FinanceLedger {
                 "finance entry '{id}' does not belong to the active account"
             )));
         };
+        transaction.commit().map_err(sqlite_err)?;
         let created_at = DateTime::parse_from_rfc3339(&created_str)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or(now);

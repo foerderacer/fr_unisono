@@ -929,6 +929,7 @@ export function App() {
         </Suspense>
       ) : activeModule?.id === "finance" ? (
         <FinanceView
+          key={quickChatAccountKey ?? "signed-out"}
           financeFolder={overview.config.financeFolder}
           isNextcloudConnected={isNextcloudConnected}
           onOverviewUpdated={handleOverviewUpdated}

@@ -1,0 +1,286 @@
+use super::*;
+use crate::FinanceEntryStatus;
+use exchange::Page;
+
+fn login() -> MailLogin {
+    MailLogin {
+        server: "https://mail.example.org".into(),
+        username: "team".into(),
+        password: "dummy".into(),
+    }
+}
+
+fn page() -> Page {
+    Page {
+        cursor: "checkpoint".into(),
+        more: true,
+        messages: vec![
+            Message {
+                id: "one".into(),
+                subject: "Ihre Rechnung Nr. 815".into(),
+                ..Default::default()
+            },
+            Message {
+                id: "two".into(),
+                attachments: vec![Attachment {
+                    id: "att-1".into(),
+                    name: "Invoice_2026-04.pdf".into(),
+                    content_type: "application/pdf".into(),
+                }],
+                ..Default::default()
+            },
+            Message {
+                id: "three".into(),
+                body: "Anbei die XRechnung.".into(),
+                ..Default::default()
+            },
+            Message {
+                id: "four".into(),
+                subject: "Einladung".into(),
+                attachments: vec![Attachment {
+                    id: "att-2".into(),
+                    name: "event.pdf".into(),
+                    content_type: "application/pdf".into(),
+                }],
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[test]
+fn detects_invoice_signals_without_flagging_every_attachment() {
+    for text in [
+        "Invoice #921",
+        "Rechnung2026",
+        "RECHNUNGSNR. 1000",
+        "E-Rechnung",
+        "XRechnung.xml",
+        "Schlussrechnung",
+    ] {
+        assert!(invoice_term(text), "{text}");
+    }
+    for text in [
+        "Rechnungsadresse",
+        "Berechnung",
+        "Einladung 2027",
+        "Quote.pdf",
+    ] {
+        assert!(!invoice_term(text), "{text}");
+    }
+}
+
+#[test]
+fn recall_net_stages_neutral_messages_with_documents_or_financial_clues() {
+    let neutral = Message {
+        id: "neutral".into(),
+        subject: "Hallo".into(),
+        body: "Anbei unsere Unterlagen.".into(),
+        attachments: vec![Attachment {
+            id: "a1".into(),
+            name: "scan.pdf".into(),
+            content_type: "application/pdf".into(),
+        }],
+        ..Default::default()
+    };
+    assert!(neutral.reason().is_none());
+    assert!(neutral.needs_content_check());
+    let body_only = Message {
+        body: "Bitte überweisen Sie 123,45 € bis zum 10.01.2027.".into(),
+        ..Default::default()
+    };
+    assert!(body_only.needs_content_check());
+    let noise = Message {
+        body: "Lunch tomorrow at 12?".into(),
+        ..Default::default()
+    };
+    assert!(!noise.needs_content_check());
+}
+
+#[test]
+fn checkpoint_and_review_survive_restart_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("finance.sqlite");
+    let ledger = FinanceLedger::open(&path).unwrap();
+    assert!(ledger.connection("a", true).unwrap().is_none());
+    ledger.save_page("a", &login(), page()).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 3);
+    assert!(ledger.list_entries("a").unwrap().is_empty());
+    assert!(ledger.mail_review("b").unwrap().candidates.is_empty());
+    let id = review.candidates[0].id.clone();
+    assert!(
+        ledger
+            .mail_action("b", MailAction::Dismiss(id.clone()))
+            .is_err()
+    );
+    ledger.mail_action("a", MailAction::Dismiss(id)).unwrap();
+    drop(ledger);
+    let ledger = FinanceLedger::open(path).unwrap();
+    assert_eq!(
+        ledger.connection("a", true).unwrap().unwrap().1,
+        "checkpoint"
+    );
+    ledger
+        .save_page(
+            "a",
+            &login(),
+            Page {
+                more: false,
+                ..page()
+            },
+        )
+        .unwrap();
+    assert!(ledger.connection("a", true).unwrap().is_none());
+    assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 2);
+}
+
+#[test]
+fn accepting_requires_a_valid_new_invoice_and_is_atomic() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    ledger.save_page("a", &login(), page()).unwrap();
+    let id = &ledger.mail_review("a").unwrap().candidates[0].id;
+    let mut input = UpsertFinanceEntryRequest {
+        id: None,
+        kind: FinanceEntryKind::Invoice,
+        vendor: "".into(),
+        description: "".into(),
+        category: "Parts".into(),
+        amount_cents: 1290,
+        currency: "EUR".into(),
+        entry_date: "2026-03-01".into(),
+        status: FinanceEntryStatus::Pending,
+        cloud_file_path: None,
+    };
+    assert!(ledger.accept_invoice("a", id, input.clone()).is_err());
+    input.vendor = "Vendor".into();
+    assert!(ledger.accept_invoice("b", id, input.clone()).is_err());
+    ledger.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON finance_entries BEGIN SELECT RAISE(ABORT, 'simulate failed save'); END;").unwrap();
+    assert!(ledger.accept_invoice("a", id, input.clone()).is_err());
+    ledger
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_insert")
+        .unwrap();
+    assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 3);
+    assert!(
+        ledger
+            .mail_review("a")
+            .unwrap()
+            .candidates
+            .iter()
+            .all(|c| c.label == InvoiceLabel::Unsorted)
+    );
+    ledger.accept_invoice("a", id, input.clone()).unwrap();
+    assert!(ledger.accept_invoice("a", id, input).is_err());
+    assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+    assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 2);
+}
+
+#[test]
+fn labeling_is_reversible_scoped_and_independent_of_ledger_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("finance.sqlite");
+    let ledger = FinanceLedger::open(&path).unwrap();
+    ledger.save_page("a", &login(), page()).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    let first = &review.candidates[0];
+    assert!(first.reason.starts_with(review::ATTACHMENT_PREFIX));
+    assert!(review.candidates[1].subject.contains("Rechnung"));
+    let change = |label| MailAction::Label {
+        id: first.id.clone(),
+        label,
+    };
+    assert!(
+        ledger
+            .mail_action("b", change(InvoiceLabel::Invoice))
+            .is_err()
+    );
+    ledger
+        .mail_action("a", change(InvoiceLabel::Invoice))
+        .unwrap();
+    assert!(ledger.list_entries("a").unwrap().is_empty());
+    drop(ledger);
+    let ledger = FinanceLedger::open(path).unwrap();
+    ledger.save_page("a", &login(), page()).unwrap();
+    let current = || {
+        ledger
+            .mail_review("a")
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.id == first.id)
+            .unwrap()
+            .label
+    };
+    assert_eq!(current(), InvoiceLabel::Invoice);
+    ledger
+        .mail_action("a", change(InvoiceLabel::Other))
+        .unwrap();
+    assert_eq!(current(), InvoiceLabel::Other);
+    assert!(resolve(&ledger.conn.lock().unwrap(), "a", &first.id, "entry").is_err());
+    ledger
+        .mail_action("a", change(InvoiceLabel::Unsorted))
+        .unwrap();
+    assert_eq!(current(), InvoiceLabel::Unsorted);
+}
+
+#[test]
+fn sender_examples_require_consensus_and_never_hide_messages() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    let batch = || Page {
+        messages: (0..5)
+            .map(|i| Message {
+                id: i.to_string(),
+                sender: "sales@example.org".into(),
+                subject: format!("Invoice {i}"),
+                ..Default::default()
+            })
+            .collect(),
+        ..page()
+    };
+    ledger.save_page("a", &login(), batch()).unwrap();
+    let queue = || ledger.mail_review("a").unwrap().candidates;
+    let items = queue();
+    let mark = |i: usize, label| {
+        ledger
+            .mail_action(
+                "a",
+                MailAction::Label {
+                    id: items[i].id.clone(),
+                    label,
+                },
+            )
+            .unwrap()
+    };
+    let boosted = || {
+        queue()
+            .iter()
+            .filter(|c| c.reason.contains("invoices marked"))
+            .count()
+    };
+    mark(0, InvoiceLabel::Invoice);
+    mark(1, InvoiceLabel::Invoice);
+    assert_eq!(boosted(), 0);
+    mark(2, InvoiceLabel::Invoice);
+    assert_eq!(boosted(), 2);
+    let other_login = MailLogin {
+        username: "second".into(),
+        ..login()
+    };
+    ledger.save_page("a", &other_login, batch()).unwrap();
+    assert_eq!(boosted(), 2);
+    mark(2, InvoiceLabel::Other);
+    assert_eq!(boosted(), 0);
+    mark(0, InvoiceLabel::Other);
+    mark(1, InvoiceLabel::Other);
+    assert_eq!(
+        queue()
+            .iter()
+            .filter(|c| c.reason.contains("other messages marked"))
+            .count(),
+        2
+    );
+    assert_eq!(queue().len(), 10);
+}

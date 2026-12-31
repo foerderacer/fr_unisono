@@ -1,0 +1,507 @@
+//! Opt-in, local invoice review for a team's Exchange Inbox.
+mod analysis;
+mod decision;
+mod document;
+mod exchange;
+mod jev;
+mod review;
+pub use document::InvoiceFields;
+pub use review::{CheckStatus, InvoiceCandidate, InvoiceCheck, InvoiceLabel};
+#[cfg(test)]
+mod tests;
+
+use chrono::Utc;
+use fr_core::{FrError, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use specta::Type;
+use uuid::Uuid;
+
+use super::{FinanceEntry, FinanceEntryKind, FinanceLedger, UpsertFinanceEntryRequest, sqlite_err};
+
+const KEY_ERROR: &str =
+    "Couldn't access your computer's secure password store. Reconnect your mailbox.";
+const BUSY: &str = "A mailbox check is in progress. Try again shortly.";
+
+#[derive(Deserialize, Type)]
+pub struct MailLogin {
+    server: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum MailAction {
+    Connect(MailLogin),
+    Check,
+    Disconnect,
+    Dismiss(String),
+    Label { id: String, label: InvoiceLabel },
+    SetJevKey(String),
+    ClearJevKey,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MailReview {
+    username: Option<String>,
+    last_check: Option<String>,
+    more: bool,
+    problem: Option<String>,
+    auto_added: u32,
+    jev_connected: bool,
+    candidates: Vec<InvoiceCandidate>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredAnalysis {
+    score: i32,
+    checks: Vec<InvoiceCheck>,
+    summary: String,
+    auto_add: bool,
+    fields: InvoiceFields,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub content_type: String,
+}
+
+#[derive(Default)]
+pub(super) struct Message {
+    pub id: String,
+    pub sender: String,
+    pub subject: String,
+    pub received: String,
+    pub attachments: Vec<Attachment>,
+    pub body: String,
+}
+
+fn invoice_term(text: &str) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| {
+            matches!(
+                word,
+                "invoice"
+                    | "invoices"
+                    | "rechnung"
+                    | "rechnungen"
+                    | "rechnungskopie"
+                    | "rechnungsnummer"
+                    | "rechnungsnr"
+                    | "rechnungsbetrag"
+                    | "xrechnung"
+                    | "zugferd"
+                    | "schlussrechnung"
+                    | "abschlagsrechnung"
+                    | "teilrechnung"
+            )
+        })
+}
+
+impl Message {
+    fn reason(&self) -> Option<String> {
+        if let Some(name) = self
+            .attachments
+            .iter()
+            .find(|f| invoice_term(&f.name))
+            .map(|f| f.name.as_str())
+        {
+            return Some(format!(
+                "{}{}",
+                review::ATTACHMENT_PREFIX,
+                name.chars().take(180).collect::<String>()
+            ));
+        }
+        if invoice_term(&self.subject) {
+            return Some("Invoice wording in the subject".into());
+        }
+        let body = self.body.to_lowercase();
+        if invoice_term(&body)
+            || ["amount due", "zahlbar bis", "invoice attached"]
+                .iter()
+                .any(|phrase| body.contains(phrase))
+        {
+            return Some("Invoice wording in the message".into());
+        }
+        None
+    }
+
+    /// Recall net for invoices whose wording never appears in the attachment name,
+    /// subject or email body. Only local extraction decides whether to promote them.
+    fn needs_content_check(&self) -> bool {
+        let document_attachment = self.attachments.iter().any(|a| {
+            !a.id.is_empty()
+                && (a.name.to_lowercase().ends_with(".pdf")
+                    || a.name.to_lowercase().ends_with(".xml")
+                    || a.content_type.contains("pdf")
+                    || a.content_type.contains("xml"))
+        });
+        let body = self.body.to_lowercase();
+        let financial_clue = body.contains('€')
+            || body.contains("iban")
+            || body.contains("zahlbar")
+            || body.contains("betrag")
+            || body.contains("amount")
+            || body.contains("due");
+        document_attachment || financial_clue
+    }
+}
+
+pub(super) fn initialize(conn: &Connection) -> Result<()> {
+    conn.execute_batch("
+        CREATE TABLE IF NOT EXISTS finance_mail (
+            scope TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,
+            cursor TEXT NOT NULL, more INTEGER NOT NULL, last_check TEXT,
+            next_check INTEGER NOT NULL, problem TEXT
+        );
+        CREATE TABLE IF NOT EXISTS finance_candidates (
+            id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+            message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+            received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
+            UNIQUE(scope, mailbox, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
+        CREATE TABLE IF NOT EXISTS finance_mail_labels (
+            candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
+            invoice INTEGER NOT NULL CHECK(invoice IN (0,1))
+        );
+        CREATE TABLE IF NOT EXISTS finance_mail_staging (
+            id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+            message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+            received TEXT NOT NULL, body TEXT, attachments_json TEXT,
+            done INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(scope, mailbox, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS finance_staging_queue
+            ON finance_mail_staging(scope, done, received DESC);
+    ").map_err(sqlite_err)?;
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(finance_candidates)")
+        .map_err(sqlite_err)?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sqlite_err)?;
+    for (column, definition) in [
+        ("analysis_state", "TEXT"),
+        ("analysis_json", "TEXT"),
+        ("attachment_id", "TEXT"),
+        ("attachment_name", "TEXT"),
+        ("attachment_path", "TEXT"),
+        ("fingerprint", "TEXT"),
+        ("body", "TEXT"),
+        ("attachments_json", "TEXT"),
+    ] {
+        if !columns.iter().any(|c| c == column) {
+            conn.execute(
+                &format!("ALTER TABLE finance_candidates ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> FrError {
+    FrError::InvalidInput(message.into())
+}
+
+pub(super) fn resolve(conn: &Connection, scope: &str, id: &str, decision: &str) -> Result<()> {
+    let count = conn
+        .execute(
+            "UPDATE finance_candidates SET decision=?3
+        WHERE scope=?1 AND id=?2 AND decision IS NULL
+          AND NOT EXISTS (SELECT 1 FROM finance_mail_labels
+            WHERE candidate=?2 AND (invoice=0 OR ?3='dismissed'))",
+            params![scope, id, decision],
+        )
+        .map_err(sqlite_err)?;
+    if count == 0 {
+        return Err(invalid(
+            "This message has already been reviewed or is unavailable.",
+        ));
+    }
+    if decision != "dismissed" {
+        // The caller's ledger transaction rolls this example back if saving fails.
+        conn.execute(
+            "INSERT INTO finance_mail_labels(candidate,invoice) VALUES (?1,1)
+             ON CONFLICT(candidate) DO NOTHING",
+            [id],
+        )
+        .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+const JEV_SERVICE: &str = "de.foerderacer.fr-universal-app.finance.jev";
+const JEV_KEY_ID: &str = "typesafe-api-key";
+
+fn jev_credential() -> Result<keyring::Entry> {
+    keyring::Entry::new(JEV_SERVICE, JEV_KEY_ID).map_err(|_| invalid(KEY_ERROR))
+}
+
+fn jev_api_key() -> Result<Option<String>> {
+    match jev_credential()?.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(invalid(KEY_ERROR)),
+    }
+}
+
+impl MailLogin {
+    fn key(&self, scope: &str) -> String {
+        let identity = format!("{scope}\0{}\0{}", self.server, self.username);
+        format!("{:x}", Sha256::digest(identity))
+    }
+
+    fn credential(&self, scope: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new("de.foerderacer.fr-universal-app.finance", &self.key(scope))
+            .map_err(|_| invalid(KEY_ERROR))
+    }
+}
+
+impl FinanceLedger {
+    pub fn mail_review(&self, scope: &str) -> Result<MailReview> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut review = MailReview {
+            username: None,
+            last_check: None,
+            more: false,
+            problem: None,
+            auto_added: 0,
+            jev_connected: jev_api_key()?.is_some(),
+            candidates: Vec::new(),
+        };
+        db.query_row(
+            "SELECT username, last_check, more, problem FROM finance_mail WHERE scope=?1",
+            [scope],
+            |r| {
+                review.username = r.get(0)?;
+                review.last_check = r.get(1)?;
+                review.more = r.get(2)?;
+                review.problem = r.get(3)?;
+                Ok(())
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+        review.auto_added = db
+            .query_row(
+                "SELECT count(*) FROM finance_candidates
+                 WHERE scope=?1 AND decision IS NOT NULL AND decision != 'dismissed'",
+                [scope],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        review.candidates = review::queue(&db, scope)?;
+        Ok(review)
+    }
+
+    pub fn accept_invoice(
+        &self,
+        scope: &str,
+        candidate: &str,
+        input: UpsertFinanceEntryRequest,
+    ) -> Result<FinanceEntry> {
+        if input.id.is_some() || input.kind != FinanceEntryKind::Invoice {
+            return Err(invalid("Review the message as a new invoice."));
+        }
+        self.save_entry(scope, input, Some(candidate))
+    }
+
+    pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {
+        match action {
+            MailAction::Label { id, label } => {
+                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                review::label(&db, scope, &id, label)
+            }
+            MailAction::Dismiss(id) => {
+                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                resolve(&db, scope, &id, "dismissed")
+            }
+            MailAction::Check => self.scan_inbox(scope, true),
+            MailAction::SetJevKey(api_key) => {
+                let api_key = api_key.trim().to_owned();
+                if api_key.len() < 16 || api_key.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(invalid("Enter a valid TypeSafe API key."));
+                }
+                jev_credential()?
+                    .set_password(&api_key)
+                    .map_err(|_| invalid(KEY_ERROR))
+            }
+            MailAction::ClearJevKey => match jev_credential()?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) => Err(invalid(KEY_ERROR)),
+            },
+            MailAction::Connect(mut login) => {
+                let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
+                if self.connection(scope, false)?.is_some() {
+                    return Err(invalid("Disconnect the current mailbox first."));
+                }
+                login.server = exchange::origin(&login.server).map_err(invalid)?;
+                login.username = login.username.trim().to_owned();
+                if login.username.is_empty() || login.password.is_empty() {
+                    return Err(invalid("Enter the team mailbox login and password."));
+                }
+                // Validate before persisting either the login or the first batch.
+                let page = exchange::read(&login, "").map_err(invalid)?;
+                let credential = login.credential(scope)?;
+                credential
+                    .set_password(&login.password)
+                    .map_err(|_| invalid(KEY_ERROR))?;
+                if let Err(err) = self.save_page(scope, &login, page) {
+                    let _ = credential.delete_credential();
+                    return Err(err);
+                }
+                Ok(())
+            }
+            MailAction::Disconnect => {
+                let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
+                if let Some((login, _)) = self.connection(scope, false)? {
+                    match login.credential(scope)?.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => (),
+                        Err(_) => return Err(invalid(KEY_ERROR)),
+                    }
+                    self.conn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .execute("DELETE FROM finance_mail WHERE scope=?1", [scope])
+                        .map_err(sqlite_err)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn connection(&self, scope: &str, due_only: bool) -> Result<Option<(MailLogin, String)>> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        db.query_row(
+            "SELECT server,username,cursor FROM finance_mail
+            WHERE scope=?1 AND (NOT ?2 OR next_check BETWEEN 0 AND ?3)",
+            params![scope, due_only, Utc::now().timestamp()],
+            |r| {
+                Ok((
+                    MailLogin {
+                        server: r.get(0)?,
+                        username: r.get(1)?,
+                        password: String::new(),
+                    },
+                    r.get(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    /// Check a single batch without holding the ledger lock across network or keychain calls.
+    pub fn scan_inbox(&self, scope: &str, manual: bool) -> Result<()> {
+        let Ok(_guard) = self.mail_scan.try_lock() else {
+            return if manual { Err(invalid(BUSY)) } else { Ok(()) };
+        };
+        let Some((mut login, cursor)) = self.connection(scope, !manual)? else {
+            return Ok(());
+        };
+        login.server = exchange::origin(&login.server).map_err(invalid)?;
+        let result = login
+            .credential(scope)
+            .map_err(|_| KEY_ERROR)
+            .and_then(|entry| entry.get_password().map_err(|_| KEY_ERROR))
+            .and_then(|secret| {
+                login.password = secret;
+                exchange::read(&login, &cursor)
+            });
+        match result {
+            Ok(page) => self.save_page(scope, &login, page),
+            Err(problem) => {
+                // Don't keep retrying invalid credentials and lock out the team.
+                let next = if matches!(problem, exchange::AUTH | KEY_ERROR) {
+                    -1
+                } else {
+                    Utc::now().timestamp() + 300
+                };
+                self.conn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .execute(
+                        "UPDATE finance_mail SET next_check=?2,problem=?3 WHERE scope=?1",
+                        params![scope, next, problem],
+                    )
+                    .map_err(sqlite_err)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn save_page(&self, scope: &str, login: &MailLogin, page: exchange::Page) -> Result<()> {
+        let mut db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = db.transaction().map_err(sqlite_err)?;
+        let mailbox = login.key(scope);
+        for message in page.messages {
+            if let Some(reason) = message.reason() {
+                tx.execute(
+                    "INSERT INTO finance_candidates
+                    (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                    ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        scope,
+                        mailbox,
+                        message.id,
+                        message.sender,
+                        message.subject,
+                        message.received,
+                        reason,
+                        message.body.chars().take(4000).collect::<String>(),
+                        serde_json::to_string(&message.attachments).unwrap_or_default()
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            } else if message.needs_content_check() {
+                tx.execute(
+                    "INSERT INTO finance_mail_staging
+                    (id,scope,mailbox,message_id,sender,subject,received,body,attachments_json)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                    ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        scope,
+                        mailbox,
+                        message.id,
+                        message.sender,
+                        message.subject,
+                        message.received,
+                        message.body.chars().take(4000).collect::<String>(),
+                        serde_json::to_string(&message.attachments).unwrap_or_default()
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        let now = Utc::now();
+        tx.execute(
+            "INSERT OR REPLACE INTO finance_mail
+            (scope,server,username,cursor,more,last_check,next_check)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                scope,
+                login.server,
+                login.username,
+                page.cursor,
+                page.more,
+                now.to_rfc3339(),
+                now.timestamp() + if page.more { 0 } else { 300 }
+            ],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)
+    }
+}

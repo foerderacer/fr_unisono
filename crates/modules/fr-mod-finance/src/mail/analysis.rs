@@ -1,0 +1,737 @@
+//! Background invoice analysis: inspect the real attachment, ask Jev for a typed
+//! classification, run local financial checks, and add verified invoices as Pending.
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use fr_core::{FrError, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::FinanceEntryStatus;
+
+use super::document::{self, DocumentKind, InvoiceFields};
+use super::review::CheckStatus;
+use super::*;
+
+const MAX_CACHE_BYTES: usize = 20 * 1024 * 1024;
+
+struct Pending {
+    id: String,
+    message_id: String,
+    sender: String,
+    subject: String,
+    received: String,
+    body: String,
+    attachments_json: String,
+}
+
+struct Staged {
+    id: String,
+    mailbox: String,
+    message_id: String,
+    sender: String,
+    subject: String,
+    received: String,
+    body: String,
+    attachments_json: String,
+}
+
+impl FinanceLedger {
+    /// Content-based recall net: inspect messages that had no invoice wording so
+    /// an invoice with neutral filenames/subject/body is never missed.
+    pub fn recall_inbox(&self, scope: &str, limit: usize) -> Result<usize> {
+        let Ok(_guard) = self.analysis_scan.try_lock() else {
+            return Ok(0);
+        };
+        let Some((login, jev_key)) = self.login_for(scope)? else {
+            return Ok(0);
+        };
+        let staged = self.staged_candidates(scope, limit)?;
+        let mut promoted = 0;
+        for item in staged {
+            if self.recall_one(scope, &login, &jev_key, item) {
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
+
+    fn login_for(&self, scope: &str) -> Result<Option<(MailLogin, Option<String>)>> {
+        let Some((server, username)) = self.mail_connection(scope)? else {
+            return Ok(None);
+        };
+        let mut login = MailLogin {
+            server,
+            username,
+            password: String::new(),
+        };
+        login.server = match exchange::origin(&login.server) {
+            Ok(origin) => origin,
+            Err(_) => return Ok(None),
+        };
+        let secret = match login.credential(scope) {
+            Ok(entry) => match entry.get_password() {
+                Ok(password) => password,
+                Err(_) => return Ok(None),
+            },
+            Err(_) => return Ok(None),
+        };
+        login.password = secret;
+        Ok(Some((login, jev_api_key()?)))
+    }
+
+    fn staged_candidates(&self, scope: &str, limit: usize) -> Result<Vec<Staged>> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = db
+            .prepare(
+                "SELECT id,mailbox,message_id,sender,subject,received,coalesce(body,''),
+                        coalesce(attachments_json,'')
+                 FROM finance_mail_staging
+                 WHERE scope=?1 AND done=0
+                 ORDER BY received DESC, id
+                 LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![scope, limit as i64], |r| {
+                Ok(Staged {
+                    id: r.get(0)?,
+                    mailbox: r.get(1)?,
+                    message_id: r.get(2)?,
+                    sender: r.get(3)?,
+                    subject: r.get(4)?,
+                    received: r.get(5)?,
+                    body: r.get(6)?,
+                    attachments_json: r.get(7)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)
+    }
+
+    fn recall_one(
+        &self,
+        scope: &str,
+        login: &MailLogin,
+        jev_key: &Option<String>,
+        item: Staged,
+    ) -> bool {
+        let attachments: Vec<Attachment> =
+            serde_json::from_str(&item.attachments_json).unwrap_or_default();
+        let mut promoted = false;
+        if let Some(att) = best_attachment(&attachments)
+            && let Ok(bytes) = exchange::attachment(login, &att.id)
+        {
+            let (fields, document_text) =
+                document::parse_attachment(&att.name, "", &bytes, &item.body, &item.sender);
+            let local_invoice = fields.structured
+                || (fields.kind == DocumentKind::Invoice
+                    && (fields.invoice_number.is_some() || fields.gross_cents.is_some()));
+            let financial_clue = fields.invoice_number.is_some()
+                || fields.gross_cents.is_some()
+                || fields.iban.is_some()
+                || fields.recipient.is_some();
+            let jev_invoice = !local_invoice
+                && financial_clue
+                && jev_key.as_deref().is_some_and(|key| {
+                    let state = jev::state_text(
+                        &fields,
+                        &item.subject,
+                        &item.sender,
+                        &item.body,
+                        &document_text,
+                    );
+                    jev::classify(&state, key)
+                        .ok()
+                        .is_some_and(|v| v.kind == DocumentKind::Invoice && v.probability >= 0.8)
+                });
+            if local_invoice || jev_invoice {
+                let reason = if fields.structured {
+                    "Structured e-invoice found inside attachment"
+                } else {
+                    "Invoice wording found inside attachment"
+                };
+                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db.execute(
+                    "INSERT INTO finance_candidates
+                    (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                    ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        scope,
+                        item.mailbox,
+                        item.message_id,
+                        item.sender,
+                        item.subject,
+                        item.received,
+                        reason,
+                        item.body.chars().take(4000).collect::<String>(),
+                        item.attachments_json,
+                    ],
+                );
+                promoted = true;
+            }
+        }
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = db.execute(
+            "UPDATE finance_mail_staging SET done=1 WHERE id=?1",
+            [item.id],
+        );
+        promoted
+    }
+
+    /// Inspect up to `limit` unread candidates. Runs one attachment download at a time.
+    pub fn analyze_inbox(&self, scope: &str, limit: usize) -> Result<usize> {
+        let Ok(_guard) = self.analysis_scan.try_lock() else {
+            return Ok(0);
+        };
+        let Some((login, jev_key)) = self.login_for(scope)? else {
+            return Ok(0);
+        };
+        let pending = self.pending_candidates(scope, limit)?;
+        let cache_dir = attachment_cache_dir()?;
+        let mut count = 0;
+        for item in pending {
+            let history = {
+                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                history(&db, scope)
+            };
+            self.analyze_one(scope, &login, &jev_key, &history, &cache_dir, item);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn mail_connection(&self, scope: &str) -> Result<Option<(String, String)>> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        db.query_row(
+            "SELECT server,username FROM finance_mail WHERE scope=?1",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    fn pending_candidates(&self, scope: &str, limit: usize) -> Result<Vec<Pending>> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = db
+            .prepare(
+                "SELECT id,message_id,sender,subject,received,coalesce(body,''),
+                        coalesce(attachments_json,'')
+                 FROM finance_candidates
+                 WHERE scope=?1 AND decision IS NULL AND analysis_state IS NULL
+                 ORDER BY (reason LIKE 'Attachment · %') DESC, received DESC, id
+                 LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![scope, limit as i64], |r| {
+                Ok(Pending {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    sender: r.get(2)?,
+                    subject: r.get(3)?,
+                    received: r.get(4)?,
+                    body: r.get(5)?,
+                    attachments_json: r.get(6)?,
+                })
+            })
+            .map_err(sqlite_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_err)
+    }
+
+    fn analyze_one(
+        &self,
+        scope: &str,
+        login: &MailLogin,
+        jev_key: &Option<String>,
+        history: &decision::History,
+        cache_dir: &Path,
+        item: Pending,
+    ) {
+        let mut attachments: Vec<Attachment> =
+            serde_json::from_str(&item.attachments_json).unwrap_or_default();
+        let mut body = item.body.clone();
+        if attachments.is_empty() && !item.message_id.is_empty() {
+            // Older candidates were stored before attachment metadata was cached.
+            if let Ok(fresh) = exchange::message(login, &item.message_id) {
+                attachments = fresh.attachments;
+                if !fresh.body.is_empty() {
+                    body = fresh.body;
+                }
+                let json = serde_json::to_string(&attachments).unwrap_or_default();
+                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db.execute(
+                    "UPDATE finance_candidates SET attachments_json=?2, body=?3 WHERE id=?1",
+                    params![item.id, json, body.chars().take(4000).collect::<String>()],
+                );
+            }
+        }
+        let chosen = best_attachment(&attachments);
+        let mut checks = Vec::new();
+        let bytes = match chosen {
+            Some(att) => match exchange::attachment(login, &att.id) {
+                Ok(data) => Some((att.name.clone(), data)),
+                Err(_) => {
+                    let analysis = StoredAnalysis {
+                        score: 0,
+                        checks: vec![InvoiceCheck {
+                            name: "Attachment".into(),
+                            status: CheckStatus::Warning,
+                            detail: "The invoice attachment couldn't be downloaded. Check the original in webmail.".into(),
+                        }],
+                        summary: "Review required · attachment unavailable".into(),
+                        auto_add: false,
+                        fields: document::from_email(&body, &item.sender, &item.subject).0,
+                    };
+                    self.store_analysis(
+                        scope,
+                        &item.id,
+                        AnalysisRecord {
+                            state: "failed",
+                            analysis: &analysis,
+                            fingerprint: None,
+                            attachment_path: None,
+                            attachment_name: None,
+                        },
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let (mut fields, document_text) = match &bytes {
+            Some((name, data)) => document::parse_attachment(name, "", data, &body, &item.sender),
+            None => document::from_email(&body, &item.sender, &item.subject),
+        };
+
+        let mut jev_override = None;
+        let mut jev_failed = false;
+        if let Some(key) = jev_key {
+            let state =
+                jev::state_text(&fields, &item.subject, &item.sender, &body, &document_text);
+            match jev::classify(&state, key) {
+                Ok(verdict) => {
+                    let confident = verdict.probability >= 0.8;
+                    let status = if confident && verdict.kind == DocumentKind::Invoice {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Warning
+                    };
+                    checks.push(InvoiceCheck {
+                        name: "Jev classification".into(),
+                        status,
+                        detail: format!(
+                            "{} · {}% probability ({}).",
+                            kind_label(verdict.kind),
+                            (verdict.probability * 100.0).round() as u32,
+                            verdict.model
+                        ),
+                    });
+                    if verdict.probability >= 0.7 {
+                        jev_override = Some(verdict.kind);
+                    }
+                    if let Some(addressed) = verdict.addressed
+                        && addressed < 0.3
+                        && fields.recipient.is_some()
+                    {
+                        checks.push(InvoiceCheck {
+                            name: "Billing address".into(),
+                            status: CheckStatus::Warning,
+                            detail: "Jev could not confirm FördeRacer as the recipient.".into(),
+                        });
+                    }
+                }
+                Err(problem) => {
+                    jev_failed = true;
+                    checks.push(InvoiceCheck {
+                        name: "Jev classification".into(),
+                        status: CheckStatus::Warning,
+                        detail: problem,
+                    });
+                }
+            }
+        }
+        if let Some(kind) = jev_override {
+            fields.kind = kind;
+        }
+
+        let mut assessment = decision::assess(&fields, history);
+        for check in &checks {
+            if check.name == "Jev classification" && check.status == CheckStatus::Pass {
+                assessment.score += 15;
+            }
+        }
+        assessment.checks.extend(checks);
+        if jev_failed
+            || assessment
+                .checks
+                .iter()
+                .any(|c| c.status == CheckStatus::Warning)
+        {
+            assessment.auto_add = false;
+            assessment.summary = "Review required".into();
+        }
+
+        let fingerprint = bytes
+            .as_ref()
+            .map(|(_, data)| format!("{:x}", Sha256::digest(data)));
+        if let Some(fp) = &fingerprint
+            && history.fingerprints.contains(fp)
+        {
+            assessment.auto_add = false;
+            assessment.summary = "Review required · duplicate attachment".into();
+            assessment.checks.push(InvoiceCheck {
+                name: "Duplicate check".into(),
+                status: CheckStatus::Warning,
+                detail: "This exact document was already processed.".into(),
+            });
+        }
+
+        let (attachment_path, attachment_name) = match (&bytes, chosen) {
+            (Some((name, data)), Some(att)) if data.len() <= MAX_CACHE_BYTES => {
+                match save_original(cache_dir, &item.id, name, data) {
+                    Ok(path) => (
+                        Some(path.to_string_lossy().to_string()),
+                        Some(att.name.clone()),
+                    ),
+                    Err(_) => (None, Some(att.name.clone())),
+                }
+            }
+            (_, Some(att)) => (None, Some(att.name.clone())),
+            _ => (None, None),
+        };
+        let analysis = StoredAnalysis {
+            score: assessment.score,
+            checks: assessment.checks.clone(),
+            summary: assessment.summary.clone(),
+            auto_add: assessment.auto_add,
+            fields,
+        };
+        self.store_analysis(
+            scope,
+            &item.id,
+            AnalysisRecord {
+                state: "done",
+                analysis: &analysis,
+                fingerprint: fingerprint.as_deref(),
+                attachment_path: attachment_path.as_deref(),
+                attachment_name: attachment_name.as_deref(),
+            },
+        );
+
+        if assessment.auto_add {
+            let req = pending_entry_request(&item, &analysis.fields);
+            let _ = self.save_entry(scope, req, Some(&item.id));
+        }
+    }
+
+    /// Read a cached original for the UI preview, rejecting any path outside the
+    /// Finance attachment cache.
+    pub fn read_cached_attachment(&self, raw: &str) -> Result<Vec<u8>> {
+        read_in_cache(&attachment_cache_dir()?, raw)
+    }
+
+    fn store_analysis(&self, scope: &str, candidate: &str, record: AnalysisRecord<'_>) {
+        let Ok(json) = serde_json::to_string(record.analysis) else {
+            return;
+        };
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = db.execute(
+            "UPDATE finance_candidates
+             SET analysis_state=?3, analysis_json=?4, fingerprint=?5,
+                 attachment_path=?6, attachment_name=?7
+             WHERE scope=?1 AND id=?2 AND decision IS NULL",
+            params![
+                scope,
+                candidate,
+                record.state,
+                json,
+                record.fingerprint,
+                record.attachment_path,
+                record.attachment_name
+            ],
+        );
+    }
+}
+
+struct AnalysisRecord<'a> {
+    state: &'a str,
+    analysis: &'a StoredAnalysis,
+    fingerprint: Option<&'a str>,
+    attachment_path: Option<&'a str>,
+    attachment_name: Option<&'a str>,
+}
+
+fn read_in_cache(root: &Path, raw: &str) -> Result<Vec<u8>> {
+    let root = std::fs::canonicalize(root)?;
+    let path = std::fs::canonicalize(raw)
+        .map_err(|_| FrError::InvalidInput("The cached attachment is not available.".into()))?;
+    if !path.starts_with(&root) {
+        return Err(FrError::InvalidInput(
+            "The cached attachment is not available.".into(),
+        ));
+    }
+    let bytes = std::fs::read(&path)?;
+    if bytes.len() > MAX_CACHE_BYTES {
+        return Err(FrError::InvalidInput(
+            "The attachment is too large to preview here.".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn kind_label(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::Invoice => "Invoice",
+        DocumentKind::CreditNote => "Credit note",
+        DocumentKind::Reminder => "Reminder",
+        DocumentKind::Cancellation => "Cancellation",
+        DocumentKind::Quotation => "Quotation",
+        DocumentKind::DeliveryNote => "Delivery note",
+        DocumentKind::OrderConfirmation => "Order confirmation",
+        DocumentKind::Other => "Other document",
+    }
+}
+
+fn best_attachment(attachments: &[Attachment]) -> Option<&Attachment> {
+    let scored = |a: &Attachment| -> u8 {
+        let lower = a.name.to_lowercase();
+        let relevant = invoice_term(&lower);
+        let parsable = lower.ends_with(".pdf")
+            || lower.ends_with(".xml")
+            || a.content_type.contains("pdf")
+            || a.content_type.contains("xml");
+        u8::from(relevant) * 4 + u8::from(parsable) * 2 + u8::from(!a.id.is_empty())
+    };
+    attachments
+        .iter()
+        .filter(|a| !a.id.is_empty())
+        .max_by_key(|a| scored(a))
+}
+
+fn attachment_cache_dir() -> Result<PathBuf> {
+    let dir = FinanceLedger::default_db_path()?
+        .parent()
+        .map(|p| p.join("invoice_attachments"))
+        .unwrap_or_else(|| PathBuf::from("invoice_attachments"));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBuf> {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let file = format!("{}_{}", id.chars().take(36).collect::<String>(), safe);
+    let path = dir.join(if file.ends_with('.') || safe.is_empty() {
+        format!("{file}.bin")
+    } else {
+        file
+    });
+    fs::write(&path, data)?;
+    Ok(path)
+}
+
+fn history(db: &Connection, scope: &str) -> decision::History {
+    let mut history = decision::History::default();
+    let mut stmt = db
+        .prepare(
+            "SELECT vendor,description FROM finance_entries
+             WHERE account_scope=?1 AND kind='invoice'",
+        )
+        .ok();
+    if let Some(stmt) = stmt.as_mut()
+        && let Ok(rows) = stmt.query_map([scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+    {
+        for row in rows.flatten() {
+            let key = decision::normalize_key(&row.0);
+            if !key.is_empty() {
+                history.vendors.insert(key);
+            }
+            let number = row
+                .1
+                .split("Invoice ")
+                .nth(1)
+                .and_then(|s| s.split(" · ").next());
+            if let Some(key) = decision::invoice_key(Some(&row.0), number) {
+                history.invoice_keys.insert(key);
+            }
+        }
+    }
+    let mut stmt = db
+        .prepare("SELECT sender,analysis_json,fingerprint FROM finance_candidates WHERE scope=?1");
+    if let Ok(stmt) = stmt.as_mut()
+        && let Ok(rows) = stmt.query_map([scope], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+    {
+        for row in rows.flatten() {
+            let vendor_key = decision::normalize_key(&row.0);
+            if !vendor_key.is_empty() {
+                history.vendors.insert(vendor_key.clone());
+            }
+            if let Some(fp) = row.2 {
+                history.fingerprints.insert(fp);
+            }
+            let Some(analysis) = row
+                .1
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<StoredAnalysis>(raw).ok())
+            else {
+                continue;
+            };
+            if let Some(vendor) = &analysis.fields.vendor {
+                let key = decision::normalize_key(vendor);
+                if !key.is_empty() {
+                    history.vendors.insert(key.clone());
+                    if let Some(iban) = &analysis.fields.iban {
+                        let compact: String = iban.chars().filter(|c| !c.is_whitespace()).collect();
+                        history.vendor_ibans.insert(key, compact);
+                    }
+                }
+            }
+            if let Some(key) = decision::invoice_key(
+                analysis.fields.vendor.as_deref(),
+                analysis.fields.invoice_number.as_deref(),
+            ) {
+                history.invoice_keys.insert(key.clone());
+                if let (Some(amount), Some(currency)) = (
+                    analysis.fields.gross_cents,
+                    analysis.fields.currency.as_deref(),
+                ) {
+                    history
+                        .fingerprints
+                        .insert(format!("{key}\0{amount}\0{currency}"));
+                }
+            }
+        }
+    }
+    history
+}
+
+fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanceEntryRequest {
+    let invoice_number = fields.invoice_number.as_deref().unwrap_or("unknown");
+    let description = format!(
+        "Invoice {invoice_number} · Auto-verified from {} · {}",
+        item.subject.chars().take(100).collect::<String>(),
+        item.received.chars().take(10).collect::<String>()
+    );
+    let vendor = fields
+        .vendor
+        .clone()
+        .unwrap_or_else(|| document::clean_vendor(&item.sender));
+    let date = fields
+        .issue_date
+        .clone()
+        .or_else(|| {
+            let received = item.received.chars().take(10).collect::<String>();
+            chrono::NaiveDate::parse_from_str(&received, "%Y-%m-%d")
+                .ok()
+                .map(|_| received)
+        })
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    UpsertFinanceEntryRequest {
+        id: None,
+        kind: FinanceEntryKind::Invoice,
+        vendor,
+        description: description.chars().take(2000).collect(),
+        category: "General".into(),
+        amount_cents: fields.gross_cents.unwrap_or(0),
+        currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
+        entry_date: date,
+        status: FinanceEntryStatus::Pending,
+        cloud_file_path: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_invoice_pdf_over_other_attachments() {
+        let files = vec![
+            Attachment {
+                id: "1".into(),
+                name: "logo.png".into(),
+                content_type: "image/png".into(),
+            },
+            Attachment {
+                id: "2".into(),
+                name: "Rechnung_2026.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                id: "3".into(),
+                name: "terms.txt".into(),
+                content_type: "text/plain".into(),
+            },
+        ];
+        assert_eq!(best_attachment(&files).unwrap().id, "2");
+        assert!(best_attachment(&[]).is_none());
+    }
+
+    #[test]
+    fn cached_attachment_preview_rejects_paths_outside_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("invoice_attachments");
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("invoice.pdf");
+        fs::write(&inside, b"%PDF-1.4 sample").unwrap();
+        let outside = dir.path().join("secret.txt");
+        fs::write(&outside, b"private").unwrap();
+        assert_eq!(
+            read_in_cache(&root, inside.to_str().unwrap()).unwrap(),
+            b"%PDF-1.4 sample"
+        );
+        assert!(read_in_cache(&root, outside.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn builds_pending_entry_from_extracted_fields() {
+        let item = Pending {
+            id: "c1".into(),
+            message_id: String::new(),
+            sender: "billing@example.org".into(),
+            subject: "Ihre Rechnung".into(),
+            received: "2026-12-01T10:00:00Z".into(),
+            body: String::new(),
+            attachments_json: String::new(),
+        };
+        let fields = InvoiceFields {
+            invoice_number: Some("RE-99".into()),
+            vendor: Some("Example GmbH".into()),
+            gross_cents: Some(11900),
+            currency: Some("EUR".into()),
+            issue_date: Some("2026-11-28".into()),
+            ..Default::default()
+        };
+        let req = pending_entry_request(&item, &fields);
+        assert_eq!(req.vendor, "Example GmbH");
+        assert_eq!(req.amount_cents, 11900);
+        assert_eq!(req.entry_date, "2026-11-28");
+        assert_eq!(req.status, FinanceEntryStatus::Pending);
+        assert!(req.description.contains("RE-99"));
+    }
+}

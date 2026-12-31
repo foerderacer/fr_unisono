@@ -29,6 +29,7 @@ import type {
   WorkspaceOverview_Serialize,
 } from "../bindings/tauri";
 import { ErrorBanner } from "../components/ErrorBanner";
+import { InvoiceInbox } from "../components/finance/InvoiceInbox";
 import { FilePreviewPane } from "../components/files/FilePreviewPane";
 import { InspectorEmptyPane } from "../components/shell/InspectorEmptyPane";
 import { NoticeBanner } from "../components/shell/NoticeBanner";
@@ -76,6 +77,7 @@ interface FinanceViewProps {
 }
 
 interface EntryDraft {
+  candidateId?: string;
   id: string | null;
   kind: FinanceEntryKind;
   vendor: string;
@@ -395,7 +397,7 @@ export function FinanceView({
         entryDate: draft.entryDate,
         status: draft.status,
         cloudFilePath: draft.cloudFilePath.trim() || null,
-      });
+      }, draft.candidateId);
       setDraft(null);
       await loadLedger();
       flashNotice("Entry saved.");
@@ -908,6 +910,21 @@ export function FinanceView({
       }
       headerRight={
         <div className="flex items-center gap-1">
+          {isNextcloudConnected && (
+            <InvoiceInbox
+              editing={!!draft}
+              onReview={(candidate) => {
+                setError(null);
+                setDraft({
+                  ...emptyDraft(),
+                  candidateId: candidate.id,
+                  vendor: candidate.sender,
+                  description: candidate.subject,
+                  entryDate: candidate.received.slice(0, 10) || todayIsoDate(),
+                });
+              }}
+            />
+          )}
           <div className="relative mr-1">
             <Search
               className="pointer-events-none absolute top-1/2 left-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
@@ -1595,6 +1612,7 @@ export function FinanceView({
                   </label>
                   <Select
                     id="finance-entry-type"
+                    disabled={!!draft.candidateId}
                     ariaLabel="Entry type"
                     value={draft.kind}
                     onChange={(val) =>

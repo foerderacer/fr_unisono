@@ -11,6 +11,16 @@ Cross-platform desktop workspace (**Windows** & **macOS**) built with **Rust** a
 - In **Settings > Modules**, show or hide Files, Docs, Finance, 3D Printing, Chat, Automations, and MCP / AI. This device remembers your choices. Hidden modules lose their navigation buttons and shortcuts. Settings stays available so you can sign in or choose **Show all**. Hiding a module preserves its data and leaves background services and write approvals in place.
 - **Dual MCP Support:** Built-in local MCP Server (`127.0.0.1`, off by default) and MCP Client capabilities.
 
+## Invoice inbox
+
+Sign in to Nextcloud in the desktop app and open **Finance → Invoice inbox**. Use a trusted HTTPS webmail origin, for example `https://mail.example.org`, and the mailbox login. Check with your IT team whether the mailbox permits Exchange Web Services with NTLM. The connector is read-only and cannot display a browser sign-in or a second-factor challenge; the mailbox password is stored only in the OS credential store.
+
+The first check covers read and unread Inbox messages; later checks run every five minutes while the app is running. Messages are pre-selected using German and English invoice wording in attachment names, subjects and message text, plus a content-based recall net that inspects PDF/XML attachments and financial clues even when no wording appears. Mail is never modified.
+
+Each selected attachment is downloaded into a private local cache and inspected with Poppler `pdftotext` (pure-Rust PDF fallback), embedded ZUGFeRD XML, and UBL/CII e-invoice parsing. Extracted fields are checked locally for math consistency, duplicates, recipient, known supplier and IBAN changes. With an optional TypeSafe API key (entered in **Invoice inbox → Jev classification**, stored only in the OS credential store), Jev (`jev-latest`) provides a typed document classification; Finance code owns all thresholds and final decisions.
+
+Verified invoices are added to the ledger automatically as **Pending** with an explainable check summary. Exceptions stay in the review queue, sorted by warning priority, with the email text, extracted fields, warning reasons, an inline PDF preview and an **Open original** action. Review labels are reversible and only adjust sender ranking; they never create ledger entries. Payment approval and payment execution are never automated. The review queue, cached originals and scan progress are local to this computer and Nextcloud account.
+
 ## Workspace Layout
 
 ```text

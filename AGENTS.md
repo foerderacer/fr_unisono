@@ -55,6 +55,7 @@ This repository may be **public**. Strictly enforce:
 - **Never commit secrets, credentials, tokens, signing keys, or private internal endpoints.**
   - The built-in default Nextcloud server URL is `https://dock.foerderacer.de` and can be overridden via build-time environment variable (`FR_DEFAULT_NEXTCLOUD_URL`) / CI repository variable, while always allowing users to configure/change the server URL in the app UI.
 - **Credential Storage:** Persist Nextcloud app passwords and external MCP tokens exclusively in the OS credential store via `keyring` (Windows Credential Manager / macOS Keychain)—never plaintext files.
+- **Finance mail:** Keep Exchange access opt-in and read-only. Store mailbox passwords and the optional TypeSafe Jev API key only via `keyring`. Scope review examples and cached originals to the signed-in account and mailbox. Local checks (math, duplicates, supplier, IBAN) and Jev classification decide which verified invoices enter the ledger automatically as `Pending`; ambiguous or flagged documents stay in the review queue. Never automate payment approval or payment execution.
 - **MCP Server Safety:**
   - Bind strictly to `127.0.0.1` (never `0.0.0.0`).
   - Require an auto-generated Bearer token.

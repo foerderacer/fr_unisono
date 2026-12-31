@@ -1,0 +1,777 @@
+//! Local document intelligence: read invoice XML (XRechnung, ZUGFeRD, UBL)
+//! and PDF text, then extract financial fields without external services.
+use roxmltree::Document as XmlDocument;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DocumentKind {
+    Invoice,
+    CreditNote,
+    Reminder,
+    Cancellation,
+    Quotation,
+    DeliveryNote,
+    OrderConfirmation,
+    #[default]
+    Other,
+}
+
+impl DocumentKind {
+    pub fn is_invoice(self) -> bool {
+        matches!(self, Self::Invoice)
+    }
+
+    pub fn is_other_document(self) -> bool {
+        matches!(
+            self,
+            Self::CreditNote
+                | Self::Reminder
+                | Self::Cancellation
+                | Self::Quotation
+                | Self::DeliveryNote
+                | Self::OrderConfirmation
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoiceFields {
+    pub invoice_number: Option<String>,
+    pub vendor: Option<String>,
+    pub recipient: Option<String>,
+    #[specta(type = Option<f64>)]
+    pub net_cents: Option<i64>,
+    #[specta(type = Option<f64>)]
+    pub vat_cents: Option<i64>,
+    #[specta(type = Option<f64>)]
+    pub gross_cents: Option<i64>,
+    pub currency: Option<String>,
+    pub issue_date: Option<String>,
+    pub due_date: Option<String>,
+    pub iban: Option<String>,
+    pub kind: DocumentKind,
+    pub structured: bool,
+    pub scanned: bool,
+    pub has_text: bool,
+}
+
+impl InvoiceFields {
+    /// Merge fields found in the email body or sender without overwriting
+    /// values that came from the document itself.
+    fn merge_context(&mut self, body: &str, sender: &str) {
+        if self.vendor.is_none() {
+            self.vendor = Some(clean_vendor(sender));
+        }
+        if self.invoice_number.is_none() {
+            self.invoice_number = find_invoice_number(body);
+        }
+        if self.issue_date.is_none() {
+            self.issue_date =
+                find_date(body, &["rechnungsdatum", "datum", "invoice date", "issued"]);
+        }
+        if self.due_date.is_none() {
+            self.due_date = find_date(
+                body,
+                &[
+                    "zahlbar bis",
+                    "fällig",
+                    "faellig",
+                    "due date",
+                    "payment due",
+                ],
+            );
+        }
+        if self.gross_cents.is_none() {
+            let (amount, currency) = find_amount(
+                body,
+                &[
+                    "rechnungsbetrag",
+                    "gesamtbetrag",
+                    "zu zahlender betrag",
+                    "amount due",
+                    "total",
+                ],
+            );
+            self.gross_cents = amount;
+            if self.currency.is_none() {
+                self.currency = currency;
+            }
+        }
+        if self.iban.is_none() {
+            self.iban = find_iban(body);
+        }
+        if !self.has_text {
+            self.kind = classify_document(&format!("{body} {sender}"));
+        }
+    }
+}
+
+/// Inspect one attachment and combine it with the enclosing email's context.
+pub(super) fn from_email(body: &str, sender: &str, subject: &str) -> (InvoiceFields, String) {
+    let mut fields = from_text(&format!("{subject}\n{body}"), body, sender);
+    fields.has_text = true;
+    fields.merge_context(body, sender);
+    (fields, limit_text(body))
+}
+
+pub(super) fn parse_attachment(
+    name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    body: &str,
+    sender: &str,
+) -> (InvoiceFields, String) {
+    let mut fields = InvoiceFields::default();
+    let mut text = String::new();
+    let lower = name.to_lowercase();
+    let head = &bytes[..bytes.len().min(1024)];
+    let pdf_header = head.windows(4).any(|w| w == b"%PDF");
+    let is_pdf = pdf_header
+        || ((lower.ends_with(".pdf") || content_type.contains("pdf"))
+            && trimmed_text(bytes).is_none());
+    let is_xml = lower.ends_with(".xml")
+        || content_type.contains("xml")
+        || bytes
+            .iter()
+            .take(64)
+            .any(|b| !b.is_ascii_whitespace() && *b != 0xef && *b != 0xbb && *b != 0xbf)
+            && trimmed_text(bytes)
+                .map(|t| t.starts_with('<') || t.starts_with("<?xml"))
+                .unwrap_or(false);
+
+    if is_pdf {
+        if let Some(xml) = embedded_xml(bytes) {
+            fields = from_xml(&xml);
+            text = limit_text(&xml);
+        }
+        if !fields.structured {
+            let extracted =
+                pdf_text(bytes).or_else(|| pdf_extract::extract_text_from_mem(bytes).ok());
+            if let Some(extracted) = extracted {
+                let extracted = limit_text(&extracted);
+                if !extracted.trim().is_empty() {
+                    fields = from_text(&extracted, body, sender);
+                    fields.has_text = true;
+                    text = extracted;
+                } else {
+                    fields.scanned = true;
+                    fields.vendor = Some(clean_vendor(sender));
+                }
+            } else {
+                fields.scanned = true;
+                fields.vendor = Some(clean_vendor(sender));
+            }
+        }
+    } else if is_xml {
+        if let Some(xml) = trimmed_text(bytes) {
+            fields = from_xml(&xml);
+            text = limit_text(&xml);
+            if !fields.structured {
+                fields = from_text(&text, body, sender);
+                fields.has_text = true;
+            }
+        }
+    } else if let Some(plain) = trimmed_text(bytes) {
+        text = limit_text(&plain);
+        fields = from_text(&text, body, sender);
+        fields.has_text = true;
+    } else {
+        fields.scanned = true;
+        fields.vendor = Some(clean_vendor(sender));
+    }
+    fields.merge_context(body, sender);
+    (fields, text)
+}
+
+/// Prefer Poppler's `pdftotext` when installed; fall back to the bundled Rust
+/// extractor everywhere else. Reads from stdin so no temporary file is needed.
+fn pdf_text(bytes: &[u8]) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-enc", "UTF-8", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.as_mut()?.write_all(bytes).ok()?;
+    child.stdin.take();
+    let output = child.wait_with_output().ok()?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).ok()
+    } else {
+        None
+    }
+}
+
+fn limit_text(text: &str) -> String {
+    text.chars().take(200_000).collect()
+}
+
+fn trimmed_text(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let printable = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect::<String>();
+    if printable
+        .chars()
+        .take(1000)
+        .filter(|c| c.is_alphanumeric())
+        .count()
+        >= 8
+        || printable.trim_start().starts_with('<')
+    {
+        Some(printable)
+    } else {
+        None
+    }
+}
+
+/// ZUGFeRD invoices carry a structured XML document inside the PDF's EmbeddedFiles name tree.
+fn embedded_xml(bytes: &[u8]) -> Option<String> {
+    let doc = lopdf::Document::load_mem(bytes).ok()?;
+    let names = doc.catalog().ok()?.get(b"Names").ok()?.as_dict().ok()?;
+    let embedded = names.get(b"EmbeddedFiles").ok()?.as_dict().ok()?;
+    let entries = embedded.get(b"Names").ok()?.as_array().ok()?;
+    for pair in entries.chunks(2) {
+        let Some(key) = pair.first().and_then(|o| o.as_str().ok()) else {
+            continue;
+        };
+        if !key.to_ascii_lowercase().ends_with(b".xml") {
+            continue;
+        }
+        let Some(file_ref) = pair.get(1).and_then(|o| o.as_reference().ok()) else {
+            continue;
+        };
+        let file = doc.get_object(file_ref).ok()?.as_dict().ok()?;
+        let stream_ref = file
+            .get(b"EF")
+            .ok()?
+            .as_dict()
+            .ok()?
+            .get(b"F")
+            .ok()?
+            .as_reference()
+            .ok()?;
+        let stream = doc.get_object(stream_ref).ok()?.as_stream().ok()?;
+        let content = stream.decompressed_content().ok()?;
+        if let Ok(text) = String::from_utf8(content) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn local_name<'a>(node: roxmltree::Node<'a, '_>) -> &'a str {
+    node.tag_name().name()
+}
+
+fn child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.descendants()
+        .find(|n| local_name(*n) == name)
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn direct_child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.children()
+        .find(|n| n.is_element() && local_name(*n) == name)
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn from_xml(text: &str) -> InvoiceFields {
+    let Ok(doc) = XmlDocument::parse(text) else {
+        return InvoiceFields::default();
+    };
+    let root = doc.root_element();
+    let root_name = local_name(root);
+    let is_ubl = matches!(root_name, "Invoice" | "CreditNote");
+    let is_cius = root_name == "CrossIndustryInvoice";
+    if !is_ubl && !is_cius {
+        return InvoiceFields::default();
+    }
+    let mut f = InvoiceFields {
+        structured: true,
+        has_text: true,
+        kind: if root_name == "CreditNote" || child_text(root, "CreditNote").is_some() {
+            DocumentKind::CreditNote
+        } else {
+            DocumentKind::Invoice
+        },
+        ..Default::default()
+    };
+    if is_ubl {
+        f.invoice_number = direct_child_text(root, "ID").map(str::to_owned);
+        f.issue_date = child_text(root, "IssueDate").and_then(normalize_date);
+        f.due_date = child_text(root, "DueDate").and_then(normalize_date);
+        f.vendor = root
+            .descendants()
+            .find(|n| local_name(*n) == "AccountingSupplierParty")
+            .and_then(|n| {
+                ["RegistrationName", "PartyName", "Name"]
+                    .iter()
+                    .find_map(|name| child_text(n, name))
+            })
+            .map(str::to_owned);
+        f.gross_cents =
+            child_text(root, "PayableAmount").and_then(cents_with_currency(&mut f.currency));
+        f.net_cents = child_text(root, "TaxExclusiveAmount").and_then(parse_cents);
+        f.vat_cents = child_text(root, "TaxAmount").and_then(parse_cents);
+        f.iban = root
+            .descendants()
+            .find(|n| local_name(*n) == "PayeeFinancialAccount")
+            .and_then(|n| child_text(n, "ID").filter(|s| looks_like_iban(s)))
+            .or_else(|| child_text(root, "IBAN").filter(|s| looks_like_iban(s)))
+            .map(str::to_owned);
+        let customer = root
+            .descendants()
+            .find(|n| local_name(*n) == "AccountingCustomerParty")
+            .and_then(|n| child_text(n, "RegistrationName"));
+        f.recipient = customer.map(str::to_owned);
+    } else {
+        f.invoice_number = root
+            .descendants()
+            .find(|n| local_name(*n) == "ExchangedDocument")
+            .and_then(|n| child_text(n, "ID"))
+            .filter(|s| !s.starts_with("urn:"))
+            .map(str::to_owned);
+        f.issue_date = child_text(root, "DateTimeString").and_then(normalize_date);
+        f.due_date = root
+            .descendants()
+            .find(|n| local_name(*n) == "DueDateDateTime")
+            .and_then(|n| child_text(n, "DateTimeString"))
+            .and_then(normalize_date);
+        f.vendor = root
+            .descendants()
+            .find(|n| local_name(*n) == "AccountingSupplierParty")
+            .and_then(|n| {
+                ["RegistrationName", "Name"]
+                    .iter()
+                    .find_map(|name| child_text(n, name))
+            })
+            .map(str::to_owned);
+        f.gross_cents =
+            child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
+        f.net_cents = child_text(root, "NetTotalAmount").and_then(parse_cents);
+        f.vat_cents = child_text(root, "TaxTotalAmount").and_then(parse_cents);
+        f.iban = child_text(root, "IBANID")
+            .or_else(|| {
+                root.descendants()
+                    .filter(|n| matches!(local_name(*n), "IBANID" | "ID"))
+                    .filter_map(|n| n.text().map(str::trim).filter(|s| looks_like_iban(s)))
+                    .next()
+            })
+            .map(str::to_owned);
+        f.currency = f
+            .currency
+            .or_else(|| child_text(root, "InvoiceCurrencyCode").map(str::to_owned));
+        f.recipient = root
+            .descendants()
+            .find(|n| local_name(*n) == "AccountingCustomerParty")
+            .and_then(|n| child_text(n, "RegistrationName"))
+            .map(str::to_owned);
+    }
+    if f.currency.is_none() {
+        f.currency = root
+            .descendants()
+            .filter_map(|n| n.attribute("currencyID"))
+            .next()
+            .map(str::to_owned);
+    }
+    f
+}
+
+fn cents_with_currency<'a>(
+    currency: &'a mut Option<String>,
+) -> impl FnOnce(&str) -> Option<i64> + 'a {
+    move |raw| {
+        if currency.is_none() {
+            *currency = raw
+                .split_whitespace()
+                .find(|part| part.len() == 3 && part.chars().all(|c| c.is_ascii_alphabetic()))
+                .map(|s| s.to_ascii_uppercase());
+        }
+        parse_cents(raw)
+    }
+}
+
+fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
+    let combined = format!("{text}\n{body}");
+    let mut f = InvoiceFields {
+        invoice_number: find_invoice_number(text),
+        vendor: find_vendor(text),
+        recipient: if text.to_lowercase().contains("förderacer")
+            || text.to_lowercase().contains("foerderacer")
+        {
+            Some("FördeRacer".into())
+        } else {
+            None
+        },
+        issue_date: find_date(text, &["rechnungsdatum", "datum", "invoice date", "issued"]),
+        due_date: find_date(
+            text,
+            &[
+                "zahlbar bis",
+                "fällig",
+                "faellig",
+                "due date",
+                "payment due",
+            ],
+        ),
+        iban: find_iban(text),
+        kind: classify_document(&combined),
+        ..Default::default()
+    };
+    let (gross, gross_currency) = find_amount_filtered(
+        text,
+        &[
+            "rechnungsbetrag",
+            "gesamtbetrag",
+            "bruttobetrag",
+            "zu zahlender betrag",
+            "offener betrag",
+            "zahlbetrag",
+            "amount due",
+            "grand total",
+            "total amount",
+            "total",
+        ],
+        &["subtotal", "net total", "tax exclusive"],
+    );
+    f.gross_cents = gross;
+    let (net, net_currency) = find_amount(
+        text,
+        &["nettobetrag", "summe netto", "net amount", "subtotal"],
+    );
+    f.net_cents = net;
+    let (vat, vat_currency) = find_amount(text, &["umsatzsteuer", "mwst", "vat", "tax amount"]);
+    f.vat_cents = vat;
+    f.currency = gross_currency
+        .or(net_currency)
+        .or(vat_currency)
+        .or_else(|| find_currency(text));
+    if f.vendor.is_none() {
+        f.vendor = Some(clean_vendor(sender));
+    }
+    f
+}
+
+pub(super) fn clean_vendor(sender: &str) -> String {
+    let display = sender
+        .split('<')
+        .next()
+        .unwrap_or(sender)
+        .trim()
+        .trim_matches('"')
+        .trim();
+    let source = if display.is_empty() {
+        sender.split('@').nth(1).unwrap_or(sender)
+    } else {
+        display
+    };
+    source.chars().take(120).collect()
+}
+
+fn find_vendor(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        if [
+            "aussteller",
+            "rechnungssteller",
+            "lieferant",
+            "supplier",
+            "vendor",
+            "from:",
+        ]
+        .iter()
+        .any(|label| lower.contains(label))
+        {
+            let value = line.split_once(':').map(|(_, v)| v).unwrap_or(line);
+            let cleaned = value
+                .trim()
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim();
+            if cleaned.chars().count() >= 3 && cleaned.chars().count() <= 120 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn classify_document(text: &str) -> DocumentKind {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |terms: &[&str]| words.iter().any(|w| terms.contains(w));
+    if has(&["storno", "cancellation", "annullierung"]) {
+        DocumentKind::Cancellation
+    } else if has(&["gutschrift", "creditnote", "credit"]) || lower.contains("credit note") {
+        DocumentKind::CreditNote
+    } else if has(&["mahnung", "reminder", "dunning"]) {
+        DocumentKind::Reminder
+    } else if has(&["angebot", "quotation", "quote"]) {
+        DocumentKind::Quotation
+    } else if has(&["lieferschein", "deliverynote"]) || lower.contains("delivery note") {
+        DocumentKind::DeliveryNote
+    } else if has(&[
+        "bestellbestätigung",
+        "bestellbestaetigung",
+        "orderconfirmation",
+    ]) || lower.contains("order confirmation")
+    {
+        DocumentKind::OrderConfirmation
+    } else if super::invoice_term(&lower) || lower.contains("amount due") {
+        DocumentKind::Invoice
+    } else {
+        DocumentKind::Other
+    }
+}
+
+fn find_invoice_number(text: &str) -> Option<String> {
+    let lines = text.lines().take(500);
+    let re = regex::Regex::new(
+        r"(?i)(?:rechnungs[\s\-.]*(?:nummer|nr\.?)|invoice\s*(?:no\.?|number|#)|beleg[\s\-.]*nummer|document\s*no\.?)\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/]{2,30})",
+    )
+    .ok()?;
+    for line in lines {
+        if let Some(cap) = re.captures(line) {
+            return cap
+                .get(1)
+                .map(|m| clean_invoice_number(m.as_str()))
+                .filter(|s| !s.is_empty());
+        }
+    }
+    None
+}
+
+fn clean_invoice_number(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    for i in 1..chars.len() {
+        if chars[i].is_ascii_uppercase()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i..].iter().take(6).all(|c| c.is_ascii_alphabetic())
+        {
+            return chars[..i].iter().collect();
+        }
+    }
+    raw.trim_matches('/').to_owned()
+}
+
+fn find_date(text: &str, labels: &[&str]) -> Option<String> {
+    let re = regex::Regex::new(r"(\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})").ok()?;
+    for line in text.lines().take(500) {
+        let lower = line.to_lowercase();
+        if labels.iter().any(|label| lower.contains(label))
+            && let Some(cap) = re.captures(line)
+            && let Some(date) = normalize_date(&cap[1])
+        {
+            return Some(date);
+        }
+    }
+    None
+}
+
+fn normalize_date(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Some(date.format("%Y-%m-%d").to_string());
+    }
+    for fmt in ["%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%y", "%Y%m%d"] {
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, fmt) {
+            return Some(date.format("%Y-%m-%d").to_string());
+        }
+    }
+    None
+}
+
+fn find_iban(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").ok()?;
+    re.find(text).map(|m| m.as_str().to_owned())
+}
+
+fn looks_like_iban(s: &str) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    regex::Regex::new(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
+        .ok()
+        .is_some_and(|re| re.is_match(&compact))
+}
+
+fn find_currency(text: &str) -> Option<String> {
+    if text.contains('€') {
+        Some("EUR".into())
+    } else if text.contains('$') {
+        Some("USD".into())
+    } else if text.contains('£') {
+        Some("GBP".into())
+    } else {
+        let re = regex::Regex::new(r"\b(EUR|USD|GBP|CHF|DKK|SEK|NOK|PLN)\b").ok()?;
+        re.find(text).map(|m| m.as_str().to_owned())
+    }
+}
+
+fn find_amount(text: &str, labels: &[&str]) -> (Option<i64>, Option<String>) {
+    find_amount_filtered(text, labels, &[])
+}
+
+fn find_amount_filtered(
+    text: &str,
+    labels: &[&str],
+    exclude: &[&str],
+) -> (Option<i64>, Option<String>) {
+    let re = regex::Regex::new(
+        r"([A-Z]{3}\s*)?([0-9][0-9\s.,]*[0-9]|[0-9])\s*(€|\$|£|EUR|USD|GBP|CHF)?",
+    )
+    .ok()
+    .unwrap();
+    for line in text.lines().take(500) {
+        let lower = line.to_lowercase();
+        if exclude.iter().any(|term| lower.contains(term))
+            || !labels.iter().any(|label| lower.contains(label))
+        {
+            continue;
+        }
+        for cap in re.captures_iter(line) {
+            let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
+            if let Some(cents) = parse_cents(raw) {
+                let currency = cap
+                    .get(1)
+                    .map(|m| m.as_str().trim().to_ascii_uppercase())
+                    .or_else(|| cap.get(3).map(|m| currency_from_symbol(m.as_str())))
+                    .or_else(|| find_currency(line));
+                return (Some(cents), currency);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn currency_from_symbol(symbol: &str) -> String {
+    match symbol {
+        "€" => "EUR",
+        "$" => "USD",
+        "£" => "GBP",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn parse_cents(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let first = s.rfind([',', '.'])?;
+    let (whole_part, frac_part) = s.split_at(first);
+    let frac = &frac_part[1..];
+    let (integer, cents) = if frac.len() == 2 && frac.chars().all(|c| c.is_ascii_digit()) {
+        (whole_part.to_owned(), frac.to_owned())
+    } else if frac.len() == 3
+        && frac.chars().all(|c| c.is_ascii_digit())
+        && whole_part.chars().filter(|c| c.is_ascii_digit()).count() <= 3
+    {
+        // German thousands separator: 1.234 or 1,234
+        (format!("{whole_part}{frac}"), "00".to_owned())
+    } else {
+        return None;
+    };
+    let digits: String = integer.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 12 {
+        return None;
+    }
+    let units: i64 = digits.parse().ok()?;
+    let cents_num: i64 = cents.parse().ok()?;
+    units.checked_mul(100)?.checked_add(cents_num)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ubl_invoice_fields() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">
+          <cbc:ID xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">RE-2026-0815</cbc:ID>
+          <cbc:IssueDate xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">2026-12-01</cbc:IssueDate>
+          <cbc:DueDate xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">2026-12-15</cbc:DueDate>
+          <cac:AccountingSupplierParty xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+            <cac:Party><cac:PartyLegalEntity><cbc:RegistrationName xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">Example Parts GmbH</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party>
+          </cac:AccountingSupplierParty>
+          <cac:LegalMonetaryTotal xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+            <cbc:TaxExclusiveAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">200.00</cbc:TaxExclusiveAmount>
+            <cbc:TaxAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">38.00</cbc:TaxAmount>
+            <cbc:PayableAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">238.00</cbc:PayableAmount>
+          </cac:LegalMonetaryTotal>
+          <cac:PaymentMeans xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+            <cac:PayeeFinancialAccount><cbc:ID xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">DE89370400440532013000</cbc:ID></cac:PayeeFinancialAccount>
+          </cac:PaymentMeans>
+        </Invoice>"#;
+        let (f, _) = parse_attachment("xrechnung.xml", "application/xml", xml.as_bytes(), "", "");
+        assert!(f.structured);
+        assert_eq!(f.kind, DocumentKind::Invoice);
+        assert_eq!(f.invoice_number.as_deref(), Some("RE-2026-0815"));
+        assert_eq!(f.vendor.as_deref(), Some("Example Parts GmbH"));
+        assert_eq!(f.gross_cents, Some(23800));
+        assert_eq!(f.net_cents, Some(20000));
+        assert_eq!(f.vat_cents, Some(3800));
+        assert_eq!(f.currency.as_deref(), Some("EUR"));
+        assert_eq!(f.iban.as_deref(), Some("DE89370400440532013000"));
+        assert_eq!(f.due_date.as_deref(), Some("2026-12-15"));
+    }
+
+    #[test]
+    fn parses_german_invoice_text_and_not_quotations() {
+        let text = "Aussteller: Nordic GmbH\nRechnungsnummer: RE-4711\nRechnungsdatum: 03.12.2026\nZahlbar bis: 17.12.2026\nNettobetrag: 1.234,56 €\nUmsatzsteuer 19 %: 234,57 €\nGesamtbetrag: 1.469,13 €\nIBAN: DE89370400440532013000\nRechnungsadresse: FördeRacer";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            text.as_bytes(),
+            "",
+            "billing@nordic.example",
+        );
+        assert_eq!(f.kind, DocumentKind::Invoice);
+        assert_eq!(f.invoice_number.as_deref(), Some("RE-4711"));
+        assert_eq!(f.gross_cents, Some(146913));
+        assert_eq!(f.net_cents, Some(123456));
+        assert_eq!(f.vat_cents, Some(23457));
+        assert_eq!(f.currency.as_deref(), Some("EUR"));
+        assert_eq!(f.due_date.as_deref(), Some("2026-12-17"));
+        assert_eq!(f.recipient.as_deref(), Some("FördeRacer"));
+
+        let quote = "Angebot Nr. 12\nGesamtbetrag: 100,00 €";
+        assert_eq!(
+            find_invoice_number("Rechnungs Nr: RE-123456-789"),
+            Some("RE-123456-789".into())
+        );
+        assert_eq!(
+            find_invoice_number("Rechnungsnummer 0003624001Bestellnummer 42"),
+            Some("0003624001".into())
+        );
+        assert_eq!(classify_document(quote), DocumentKind::Quotation);
+        let totals = "Subtotal                     €63.90\nVAT                   €13.95\nTotal                     €77.85";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            totals.as_bytes(),
+            "",
+            "sales@easy.example",
+        );
+        assert_eq!(f.gross_cents, Some(7785));
+        assert_eq!(f.net_cents, Some(6390));
+        assert_eq!(f.vat_cents, Some(1395));
+        assert_eq!(parse_cents("1.234,56"), Some(123456));
+        assert_eq!(parse_cents("1,234.56"), Some(123456));
+        assert_eq!(parse_cents("238.00"), Some(23800));
+    }
+}
