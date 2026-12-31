@@ -25,6 +25,7 @@ import { QuickChatDrawer } from "./components/shell/QuickChatDrawer";
 import { InlineDeleteConfirm } from "./components/ui/InlineDeleteConfirm";
 import { UpdateBanner } from "./components/update/UpdateBanner";
 import { UpdateDialog } from "./components/update/UpdateDialog";
+import { openBugReport, openFeatureRequest } from "./lib/githubFeedback";
 import { listPendingMcpApprovals, resolveMcpApproval } from "./lib/mcpClient";
 import { IS_MAC_PLATFORM } from "./lib/platform";
 import { syncQuickChatAccount } from "./lib/quickChatStore";
@@ -821,6 +822,20 @@ export function App() {
           if (id === "talk") setQuickChatOpen(false);
         }}
         onToggleQuickChat={() => setQuickChatOpen((prev) => !prev)}
+        onReportBug={() => {
+          void openBugReport({
+            appVersion: overview.appVersion,
+            platform: overview.platform,
+            activeNav,
+          }).catch((err) => setError(toUserFacingError(err)));
+        }}
+        onRequestFeature={() => {
+          void openFeatureRequest({
+            appVersion: overview.appVersion,
+            platform: overview.platform,
+            activeNav,
+          }).catch((err) => setError(toUserFacingError(err)));
+        }}
       />
 
       {/* Active Unified Module Shell */}

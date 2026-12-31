@@ -13,8 +13,8 @@ import {
 } from "../bindings/tauri";
 
 const BROWSER_STORAGE_KEY = "fr_unisono_preview_config";
-export const GITHUB_RELEASES_URL =
-  "https://github.com/foerderacer/fr_unisono/releases";
+export const GITHUB_REPO_URL = "https://github.com/foerderacer/fr_unisono";
+export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 
 function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
   const fallbackConfig = {
