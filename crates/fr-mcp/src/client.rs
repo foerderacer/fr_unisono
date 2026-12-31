@@ -76,7 +76,7 @@ struct StoredServerRecord {
 pub fn build_client_config_snippet(endpoint_url: &str, bearer_token: &str) -> String {
     let snippet = json!({
         "mcpServers": {
-            "fr-universal-app": {
+            "fr-unisono": {
                 "url": endpoint_url,
                 "headers": {
                     "Authorization": format!("Bearer {bearer_token}")
@@ -191,7 +191,7 @@ impl std::fmt::Debug for McpClientManager {
 
 impl McpClientManager {
     pub fn default_store_path() -> Result<PathBuf> {
-        let proj = ProjectDirs::from("de", "foerderacer", "FRUniversalApp").ok_or_else(|| {
+        let proj = ProjectDirs::from("de", "foerderacer", "FRUnisono").ok_or_else(|| {
             FrError::InvalidConfig("unable to resolve OS config directory".into())
         })?;
         Ok(proj.config_dir().join("mcp-servers.json"))
@@ -530,7 +530,7 @@ impl McpClientManager {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "fr-universal-app", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "fr-unisono", "version": env!("CARGO_PKG_VERSION") }
             }
         });
 
@@ -658,7 +658,7 @@ impl McpClientManager {
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": { "name": "fr-universal-app", "version": env!("CARGO_PKG_VERSION") }
+                    "clientInfo": { "name": "fr-unisono", "version": env!("CARGO_PKG_VERSION") }
                 }
             }))?;
             stdin.write_all(init_line.as_bytes()).await?;

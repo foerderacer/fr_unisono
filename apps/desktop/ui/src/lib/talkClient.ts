@@ -23,8 +23,8 @@ function requireDesktop(action: string): never {
   throw {
     code: "browser_preview",
     title: "Desktop app required",
-    message: `${action} is available inside the FR Universal App desktop window.`,
-    recoveryHint: "Launch FR Universal App via Tauri.",
+    message: `${action} is available inside the FR Unisono desktop window.`,
+    recoveryHint: "Launch FR Unisono via Tauri.",
     technicalDetails: null,
   };
 }

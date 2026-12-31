@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering & Workflow Guide
 
-This file defines the architecture rules, development workflow, and quality standards for **FR Universal App** (`foerderacer/fr_universal_app`). Every contributor and AI coding agent working in this repository must follow these conventions.
+This file defines the architecture rules, development workflow, and quality standards for **FR Unisono** (`foerderacer/fr_unisono`). Every contributor and AI coding agent working in this repository must follow these conventions.
 
 ---
 

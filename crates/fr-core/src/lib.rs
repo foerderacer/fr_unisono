@@ -1,5 +1,5 @@
 //! Shared domain primitives, configuration, error model, event bus, and module contract
-//! for FR Universal App.
+//! for FR Unisono.
 //!
 //! This crate is 100% UI-agnostic and has no Tauri dependencies.
 

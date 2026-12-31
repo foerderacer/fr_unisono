@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::{ensure_same_origin, login_flow_v2_endpoint, normalize_server_url};
 
-const KEYRING_SERVICE: &str = "de.foerderacer.fr-universal-app.nextcloud";
+const KEYRING_SERVICE: &str = "de.foerderacer.fr-unisono.nextcloud";
 
 /// Authenticated Nextcloud app-password credentials.
 /// Implements a redacted [`fmt::Debug`] so secrets never leak into logs or error reports.

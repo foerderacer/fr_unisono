@@ -669,7 +669,7 @@ export function App() {
   if (!overview) {
     return (
       <div className="flex h-full items-center justify-center bg-[var(--bg-app)] p-6">
-        <h1 className="sr-only">FR Universal App</h1>
+        <h1 className="sr-only">FR Unisono</h1>
         {error ? (
           <div className="w-full max-w-md">
             <ErrorBanner error={error} />

@@ -133,10 +133,9 @@ impl ConfigStore {
 
     /// Resolves the default cross-platform config path (Windows AppData / macOS Application Support).
     pub fn default_location() -> Result<Self> {
-        let proj_dirs =
-            ProjectDirs::from("de", "foerderacer", "FRUniversalApp").ok_or_else(|| {
-                FrError::InvalidConfig("unable to resolve OS config directory".into())
-            })?;
+        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUnisono").ok_or_else(|| {
+            FrError::InvalidConfig("unable to resolve OS config directory".into())
+        })?;
         Ok(Self {
             path: proj_dirs.config_dir().join("config.json"),
         })
@@ -144,7 +143,7 @@ impl ConfigStore {
 
     /// Resolves the default cross-platform cache directory (Windows LocalAppData / macOS Caches).
     pub fn default_cache_dir() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUnisono")
             .ok_or_else(|| FrError::InvalidConfig("unable to resolve OS cache directory".into()))?;
         Ok(proj_dirs.cache_dir().to_path_buf())
     }

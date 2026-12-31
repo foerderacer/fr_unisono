@@ -1,4 +1,4 @@
-# FR Universal App
+# FR Unisono
 
 Cross-platform desktop workspace (**Windows** & **macOS**) built with **Rust** and **Tauri v2**, designed to connect seamlessly to **Nextcloud** with a modular, upgradable architecture and dual **MCP (Model Context Protocol)** support.
 

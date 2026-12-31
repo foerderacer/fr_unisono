@@ -3,7 +3,7 @@ name = "fr-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FR Universal App desktop shell"
+description = "FR Unisono desktop shell"
 
 [lib]
 name = "fr_desktop_lib"

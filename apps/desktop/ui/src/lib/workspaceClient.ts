@@ -12,9 +12,9 @@ import {
   type WorkspaceOverview_Serialize,
 } from "../bindings/tauri";
 
-const BROWSER_STORAGE_KEY = "fr_universal_app_preview_config";
+const BROWSER_STORAGE_KEY = "fr_unisono_preview_config";
 export const GITHUB_RELEASES_URL =
-  "https://github.com/foerderacer/fr_universal_app/releases";
+  "https://github.com/foerderacer/fr_unisono/releases";
 
 function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
   const fallbackConfig = {
@@ -214,7 +214,7 @@ export async function startNextcloudLogin(): Promise<LoginStartResponse> {
       code: "browser_preview",
       title: "Desktop app required",
       message: "Sign in with Nextcloud works inside the desktop application.",
-      recoveryHint: "Launch FR Universal App via Tauri to sign in.",
+      recoveryHint: "Launch FR Unisono via Tauri to sign in.",
       technicalDetails: null,
     } satisfies UserFacingError;
   }

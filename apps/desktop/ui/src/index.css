@@ -641,7 +641,7 @@ input[type="number"] {
   background: transparent;
 }
 
-/* highlight.js theme tokens mapped to FR Universal App design tokens */
+/* highlight.js theme tokens mapped to FR Unisono design tokens */
 .fr-md-preview .hljs {
   color: var(--text-primary);
   background: transparent;

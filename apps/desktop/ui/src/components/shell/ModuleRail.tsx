@@ -140,11 +140,11 @@ export function ModuleRail({
     >
       <div className="flex flex-col items-center gap-1.5">
         {/* Monogram mark */}
-        <Tooltip label="FR Universal Workspace" side="right">
+        <Tooltip label="FR Unisono" side="right">
           <button
             type="button"
             onClick={() => onSelect("files")}
-            aria-label="FR Universal Workspace"
+            aria-label="FR Unisono"
             className="mono-num mb-1.5 flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[10px] font-semibold tracking-tight text-[var(--text-primary)] transition-colors hover:border-[var(--accent-border)]"
           >
             FR

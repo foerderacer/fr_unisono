@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Release preparation helper for FR Universal App.
+ * Release preparation helper for FR Unisono.
  * Verifies clean `main` branch, reads the Cargo workspace version, and prints
  * the exact tagging & draft-publishing checklist.
  */
