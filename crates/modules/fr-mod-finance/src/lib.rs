@@ -4,7 +4,7 @@
 
 pub mod mail;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -181,17 +181,22 @@ impl FinanceLedger {
     /// One-time startup migration from FR Universal App development builds,
     /// using SQLite's backup API for a consistent snapshot.
     pub fn migrate_legacy_data() -> Result<()> {
-        let canonical = Self::default_db_path()?;
-        if canonical.exists() {
-            return Ok(());
-        }
         let Some(legacy) = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
             .map(|p| p.data_local_dir().join("finance.sqlite"))
             .filter(|p| p.exists())
         else {
             return Ok(());
         };
-        let src = Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        Self::migrate_legacy_from(&legacy, &Self::default_db_path()?)
+    }
+
+    /// Backs up `legacy` into `canonical` atomically; a failure leaves `canonical`
+    /// absent so the next startup can retry.
+    pub fn migrate_legacy_from(legacy: &Path, canonical: &Path) -> Result<()> {
+        if canonical.exists() {
+            return Ok(());
+        }
+        let src = Connection::open_with_flags(legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sqlite_err)?;
         let Some(parent) = canonical.parent() else {
             return Ok(());
@@ -210,7 +215,7 @@ impl FinanceLedger {
             let _ = std::fs::remove_file(&temp);
             return Err(err);
         }
-        std::fs::rename(&temp, &canonical)?;
+        std::fs::rename(&temp, canonical)?;
         Ok(())
     }
 
@@ -897,5 +902,34 @@ mod tests {
         let csv2 = ledger.export_csv("https://cloud.example|alice").unwrap();
         assert!(csv2.contains("\"'+SUM(A1:A2)\""));
         assert!(csv2.contains("\"'-12.50\""));
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::FinanceLedger;
+
+    #[test]
+    fn failed_migration_leaves_canonical_absent_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.sqlite");
+        let canonical = dir.path().join("canonical/finance.sqlite");
+        // Invalid SQLite file makes the backup fail.
+        std::fs::write(&legacy, b"not a sqlite database").unwrap();
+        assert!(FinanceLedger::migrate_legacy_from(&legacy, &canonical).is_err());
+        assert!(!canonical.exists());
+
+        // Replace with a valid legacy database and retry.
+        std::fs::remove_file(&legacy).unwrap();
+        let conn = rusqlite::Connection::open(&legacy).unwrap();
+        conn.execute_batch("CREATE TABLE sample (id INTEGER); INSERT INTO sample VALUES (7);")
+            .unwrap();
+        drop(conn);
+        FinanceLedger::migrate_legacy_from(&legacy, &canonical).unwrap();
+        let conn = rusqlite::Connection::open(&canonical).unwrap();
+        let value: i64 = conn
+            .query_row("SELECT id FROM sample", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
     }
 }

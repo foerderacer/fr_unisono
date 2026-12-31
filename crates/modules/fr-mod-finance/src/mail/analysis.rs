@@ -80,6 +80,14 @@ impl FinanceLedger {
         Ok(Some((login, jev_api_key(scope)?)))
     }
 
+    fn pause_on_auth(&self, scope: &str, problem: &'static str) {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = db.execute(
+            "UPDATE finance_mail SET next_check=-1,problem=?2 WHERE scope=?1",
+            params![scope, problem],
+        );
+    }
+
     fn staged_candidates(&self, scope: &str, mailbox: &str, limit: usize) -> Result<Vec<Staged>> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = db
@@ -122,72 +130,60 @@ impl FinanceLedger {
             serde_json::from_str(&item.attachments_json).unwrap_or_default();
         let mut promoted = false;
         let mut retry_later = false;
-        if let Some(att) = best_attachment(&attachments) {
-            if let Ok(bytes) = exchange::attachment(login, &att.id) {
-                let (fields, document_text) =
-                    document::parse_attachment(&att.name, "", &bytes, &item.body, &item.sender);
-                let local_invoice = fields.structured
-                    || (fields.kind == DocumentKind::Invoice
-                        && (fields.invoice_number.is_some() || fields.gross_cents.is_some()));
-                let financial_clue = fields.invoice_number.is_some()
-                    || fields.gross_cents.is_some()
-                    || fields.iban.is_some()
-                    || fields.recipient.is_some();
-                let jev_result = if !local_invoice && financial_clue {
-                    jev_key.as_deref().map(|key| {
-                        let state = jev::state_text(
-                            &fields,
-                            &item.subject,
-                            &item.sender,
-                            &item.body,
-                            &document_text,
-                        );
-                        jev::classify(&state, key)
-                    })
-                } else {
-                    None
-                };
-                let mut jev_invoice = false;
-                match jev_result {
-                    Some(Ok(v)) => {
-                        jev_invoice = v.kind == DocumentKind::Invoice && v.probability >= 0.8
-                    }
-                    Some(Err(_)) => retry_later = true,
-                    None => (),
-                }
-                if local_invoice || jev_invoice {
-                    let reason = if fields.structured {
-                        "Structured e-invoice found inside attachment"
-                    } else {
-                        "Invoice wording found inside attachment"
-                    };
-                    let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    let inserted = db.execute(
-                    "INSERT INTO finance_candidates
-                    (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-                    ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
-                    params![
-                        Uuid::new_v4().to_string(),
-                        scope,
-                        item.mailbox,
-                        item.message_id,
-                        item.sender,
-                        item.subject,
-                        item.received,
-                        reason,
-                        item.body.chars().take(4000).collect::<String>(),
-                        item.attachments_json,
-                    ],
-                );
-                    if inserted.is_err() {
-                        retry_later = true;
-                    } else {
-                        promoted = true;
+        let candidates = supported_attachments(&attachments);
+        for att in candidates.iter().take(5) {
+            match exchange::attachment(login, &att.id) {
+                Ok(bytes) => {
+                    let (fields, document_text) = document::parse_attachment(
+                        &att.name,
+                        &att.content_type,
+                        &bytes,
+                        &item.body,
+                        &item.sender,
+                    );
+                    match should_promote(
+                        &fields,
+                        &item.subject,
+                        &item.sender,
+                        &item.body,
+                        &document_text,
+                        jev_key,
+                    ) {
+                        Ok(true) => {
+                            promoted = self.promote_staged(scope, &item, fields.structured);
+                            break;
+                        }
+                        Ok(false) => (),
+                        Err(()) => {
+                            retry_later = true;
+                            break;
+                        }
                     }
                 }
-            } else {
-                retry_later = true;
+                Err(problem) => {
+                    if problem == exchange::AUTH {
+                        self.pause_on_auth(scope, exchange::AUTH);
+                    }
+                    retry_later = true;
+                    break;
+                }
+            }
+        }
+        // Messages staged on body clues alone must be checked even without a document.
+        if !promoted && !retry_later && candidates.is_empty() && !item.body.trim().is_empty() {
+            let (fields, document_text) =
+                document::from_email(&item.body, &item.sender, &item.subject);
+            if should_promote(
+                &fields,
+                &item.subject,
+                &item.sender,
+                &item.body,
+                &document_text,
+                jev_key,
+            )
+            .unwrap_or(false)
+            {
+                promoted = self.promote_staged(scope, &item, false);
             }
         }
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,6 +199,34 @@ impl FinanceLedger {
             );
         }
         promoted
+    }
+
+    fn promote_staged(&self, scope: &str, item: &Staged, structured: bool) -> bool {
+        let reason = if structured {
+            "Structured e-invoice found inside attachment"
+        } else {
+            "Invoice wording found inside attachment or message"
+        };
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        db.execute(
+            "INSERT INTO finance_candidates
+            (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+            params![
+                Uuid::new_v4().to_string(),
+                scope,
+                item.mailbox,
+                item.message_id,
+                item.sender,
+                item.subject,
+                item.received,
+                reason,
+                item.body.chars().take(4000).collect::<String>(),
+                item.attachments_json,
+            ],
+        )
+        .is_ok()
     }
 
     /// Inspect up to `limit` unread candidates. Runs one attachment download at a time.
@@ -233,7 +257,7 @@ impl FinanceLedger {
     fn mail_connection(&self, scope: &str) -> Result<Option<(String, String)>> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         db.query_row(
-            "SELECT server,username FROM finance_mail WHERE scope=?1",
+            "SELECT server,username FROM finance_mail WHERE scope=?1 AND next_check >= 0",
             [scope],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -302,7 +326,10 @@ impl FinanceLedger {
         let bytes = match chosen {
             Some(att) => match exchange::attachment(login, &att.id) {
                 Ok(data) => Some((att.name.clone(), data)),
-                Err(_) => {
+                Err(problem) => {
+                    if problem == exchange::AUTH {
+                        self.pause_on_auth(scope, exchange::AUTH);
+                    }
                     let analysis = StoredAnalysis {
                         score: 0,
                         checks: vec![InvoiceCheck {
@@ -563,7 +590,7 @@ impl FinanceLedger {
         let _ = db.execute(
             "UPDATE finance_candidates
              SET analysis_state=?3, analysis_json=?4, fingerprint=?5,
-                 attachment_path=?6, attachment_name=?7
+                 attachment_path=?6, attachment_name=?7, invoice_identity=?8
              WHERE scope=?1 AND id=?2 AND decision IS NULL",
             params![
                 scope,
@@ -572,7 +599,11 @@ impl FinanceLedger {
                 json,
                 record.fingerprint,
                 record.attachment_path,
-                record.attachment_name
+                record.attachment_name,
+                decision::invoice_key(
+                    record.analysis.fields.vendor.as_deref(),
+                    record.analysis.fields.invoice_number.as_deref(),
+                )
             ],
         );
     }
@@ -635,6 +666,50 @@ fn kind_label(kind: DocumentKind) -> &'static str {
         DocumentKind::OrderConfirmation => "Order confirmation",
         DocumentKind::Other => "Other document",
     }
+}
+
+fn supported_attachments(attachments: &[Attachment]) -> Vec<&Attachment> {
+    let supported: Vec<&Attachment> = attachments
+        .iter()
+        .filter(|a| {
+            !a.id.is_empty()
+                && (a.name.to_lowercase().ends_with(".pdf")
+                    || a.name.to_lowercase().ends_with(".xml")
+                    || a.content_type.contains("pdf")
+                    || a.content_type.contains("xml"))
+        })
+        .collect();
+    supported
+}
+
+/// Returns Ok(true) when the inspected document should be promoted, Ok(false)
+/// when it is unrelated, and Err(()) when classification failed transiently.
+fn should_promote(
+    fields: &InvoiceFields,
+    subject: &str,
+    sender: &str,
+    body: &str,
+    document_text: &str,
+    jev_key: &Option<String>,
+) -> std::result::Result<bool, ()> {
+    let local_invoice = fields.structured
+        || (fields.kind == DocumentKind::Invoice
+            && (fields.invoice_number.is_some() || fields.gross_cents.is_some()));
+    if local_invoice {
+        return Ok(true);
+    }
+    let financial_clue = fields.invoice_number.is_some()
+        || fields.gross_cents.is_some()
+        || fields.iban.is_some()
+        || fields.recipient.is_some();
+    let Some(key) = jev_key.as_deref().filter(|_| financial_clue) else {
+        // Without Jev, concrete financial clues go to the review queue rather
+        // than being silently discarded.
+        return Ok(financial_clue && (fields.gross_cents.is_some() || fields.iban.is_some()));
+    };
+    let state = jev::state_text(fields, subject, sender, body, document_text);
+    let verdict = jev::classify(&state, key).map_err(|_| ())?;
+    Ok(verdict.kind == DocumentKind::Invoice && verdict.probability >= 0.8)
 }
 
 fn best_attachment(attachments: &[Attachment]) -> Option<&Attachment> {
@@ -823,6 +898,66 @@ mod tests {
         ];
         assert_eq!(best_attachment(&files).unwrap().id, "2");
         assert!(best_attachment(&[]).is_none());
+    }
+
+    #[test]
+    fn recall_inspects_every_supported_attachment_and_body_clues() {
+        let files = vec![
+            Attachment {
+                id: "1".into(),
+                name: "cover.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                id: "2".into(),
+                name: "beleg.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                id: "3".into(),
+                name: "logo.png".into(),
+                content_type: "image/png".into(),
+            },
+        ];
+        let supported = supported_attachments(&files);
+        assert_eq!(supported.len(), 2);
+        assert_eq!(supported[0].id, "1");
+        assert_eq!(supported[1].id, "2");
+
+        let body_fields = document::from_email(
+            "Bitte zahlen Sie 238,00 ? bis 15.12.2026 an IBAN DE89 3704 0044 0532 0130 00.",
+            "sales@example.org",
+            "Unterlagen",
+        )
+        .0;
+        assert!(
+            should_promote(
+                &body_fields,
+                "Unterlagen",
+                "sales@example.org",
+                "",
+                "",
+                &None
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn auth_pause_stops_background_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+        ledger
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO finance_mail (scope,server,username,cursor,more,next_check,problem)
+                 VALUES ('a','https://mail.example.org','team','',0,-1,'paused')",
+                [],
+            )
+            .unwrap();
+        assert!(ledger.login_for("a").unwrap().is_none());
     }
 
     #[test]

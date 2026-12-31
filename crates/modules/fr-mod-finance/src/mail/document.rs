@@ -450,6 +450,24 @@ fn from_xml(text: &str) -> InvoiceFields {
             })
             .map(str::to_owned);
     }
+    let amount_currencies: Vec<String> = root
+        .descendants()
+        .filter(|n| {
+            matches!(
+                local_name(*n),
+                "PayableAmount"
+                    | "TaxExclusiveAmount"
+                    | "TaxAmount"
+                    | "GrandTotalAmount"
+                    | "TaxBasisTotalAmount"
+                    | "TaxTotalAmount"
+            )
+        })
+        .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
+        .collect();
+    f.currency_mismatch = amount_currencies
+        .iter()
+        .any(|c| amount_currencies.first().is_some_and(|first| first != c));
     if f.currency.is_none() {
         f.currency = root
             .descendants()

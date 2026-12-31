@@ -135,6 +135,14 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             0,
         ),
     }
+    if fields.currency_mismatch {
+        add!(
+            "Currency check",
+            CheckStatus::Warning,
+            "Net, VAT and gross amounts use different currencies.",
+            0,
+        );
+    }
     let mut math_ok = false;
     if let (Some(net), Some(vat), Some(gross)) =
         (fields.net_cents, fields.vat_cents, fields.gross_cents)
@@ -352,6 +360,16 @@ mod tests {
         incomplete.net_cents = None;
         assert!(!assess(&incomplete, &verified_history()).auto_add);
         assert!(!assess(&invoice(), &History::default()).auto_add);
+
+        let mut mixed = invoice();
+        mixed.currency_mismatch = true;
+        assert!(!assess(&mixed, &verified_history()).auto_add);
+        assert!(
+            assess(&mixed, &verified_history())
+                .checks
+                .iter()
+                .any(|c| c.name == "Currency check" && c.status == CheckStatus::Warning)
+        );
     }
 
     #[test]

@@ -179,6 +179,52 @@ fn accepting_requires_a_valid_new_invoice_and_is_atomic() {
 }
 
 #[test]
+fn manual_acceptance_uses_stored_invoice_identity_not_subject_text() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    let mut batch = page();
+    batch.messages = (0..2)
+        .map(|i| Message {
+            id: format!("neutral-{i}"),
+            subject: "Unterlagen".into(),
+            body: "Anbei die Unterlagen.".into(),
+            ..Default::default()
+        })
+        .collect();
+    // Insert candidates directly with neutral reasons and identical extracted identity.
+    {
+        let db = ledger.conn.lock().unwrap();
+        for i in 0..2 {
+            db.execute(
+                "INSERT INTO finance_candidates
+                 (id,scope,mailbox,message_id,sender,subject,received,reason,invoice_identity)
+                 VALUES (?1,'a','box',?2,'Example GmbH','Unterlagen','2026-01-01','Email text',?3)",
+                params![
+                    format!("c-{i}"),
+                    format!("neutral-{i}"),
+                    "examplegmbh\0RE-99"
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let input = UpsertFinanceEntryRequest {
+        id: None,
+        kind: FinanceEntryKind::Invoice,
+        vendor: "Example GmbH".into(),
+        description: "Unterlagen".into(),
+        category: "General".into(),
+        amount_cents: 11900,
+        currency: "EUR".into(),
+        entry_date: "2026-01-01".into(),
+        status: FinanceEntryStatus::Pending,
+        cloud_file_path: None,
+    };
+    ledger.accept_invoice("a", "c-0", input.clone()).unwrap();
+    assert!(ledger.accept_invoice("a", "c-1", input).is_err());
+    assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+}
+
+#[test]
 fn labeling_is_reversible_scoped_and_independent_of_ledger_approval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("finance.sqlite");

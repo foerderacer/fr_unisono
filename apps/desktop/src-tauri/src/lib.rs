@@ -129,7 +129,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
 
 fn is_allowed_app_navigation(url: &tauri::Url) -> bool {
     match url.scheme() {
-        "tauri" | "about" => true,
+        "tauri" | "about" | "blob" => true,
         "http" | "https" => matches!(
             (url.host_str(), url.port()),
             (Some("tauri.localhost"), None)
@@ -156,7 +156,9 @@ pub fn run() {
 
     // Migrate legacy Finance data before AppState opens/creates the canonical DB.
     if let Err(err) = fr_mod_finance::FinanceLedger::migrate_legacy_data() {
+        // Do not open/create an empty canonical DB on failure; next launch retries.
         tracing::error!("Could not migrate previous Finance data: {err}");
+        return;
     }
     let builder = specta_builder();
     let app_state = AppState::initialize();

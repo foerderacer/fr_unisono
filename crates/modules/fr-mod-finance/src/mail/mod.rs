@@ -297,27 +297,6 @@ fn jev_api_key(scope: &str) -> Result<Option<String>> {
     }
 }
 
-/// One-time migration on mailbox connect: move any old global Jev key into the
-/// active account scope and delete the global copy so removal stays removed.
-fn migrate_legacy_jev_key(scope: &str) {
-    let Ok(scoped) = jev_credential(scope) else {
-        return;
-    };
-    if scoped.get_password().is_ok() {
-        return;
-    }
-    for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
-        if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID)
-            && let Ok(key) = entry.get_password()
-        {
-            if scoped.set_password(&key).is_ok() {
-                let _ = entry.delete_credential();
-            }
-            return;
-        }
-    }
-}
-
 impl MailLogin {
     fn key(&self, scope: &str) -> String {
         let identity = format!("{scope}\0{}\0{}", self.server, self.username);
@@ -435,7 +414,13 @@ impl FinanceLedger {
                 }
                 jev_credential(scope)?
                     .set_password(&api_key)
-                    .map_err(|_| invalid(KEY_ERROR))
+                    .map_err(|_| invalid(KEY_ERROR))?;
+                for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
+                    if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID) {
+                        let _ = entry.delete_credential();
+                    }
+                }
+                Ok(())
             }
             MailAction::ClearJevKey => {
                 for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
@@ -460,7 +445,6 @@ impl FinanceLedger {
                 }
                 // Validate before persisting either the login or the first batch.
                 let page = exchange::read(&login, "").map_err(invalid)?;
-                migrate_legacy_jev_key(scope);
                 let credential = login.credential(scope)?;
                 credential
                     .set_password(&login.password)
