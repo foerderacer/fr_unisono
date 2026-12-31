@@ -27,7 +27,7 @@ interface DocsOutlineInspectorProps {
   viewModeLabel: string;
   onJumpToHeading: (line: number, slug: string) => void;
   onJumpToLine: (line: number) => void;
-  onRevealInFiles: (path: string) => void;
+  onRevealInFiles?: (path: string) => void;
 }
 
 export function DocsOutlineInspector({
@@ -289,7 +289,7 @@ export function DocsOutlineInspector({
           </div>
         </div>
 
-        <div>
+        {onRevealInFiles && (
           <button
             type="button"
             onClick={() => onRevealInFiles(path)}
@@ -298,7 +298,7 @@ export function DocsOutlineInspector({
             <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
             Reveal in Files
           </button>
-        </div>
+        )}
       </div>
 
       {/* Canonical h-8 Monospace Status Footer */}

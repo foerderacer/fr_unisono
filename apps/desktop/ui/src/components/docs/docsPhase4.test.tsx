@@ -561,6 +561,13 @@ describe("Phase 4 Docs export & print helpers", () => {
     await act(async () => {
       root.render(
         <SettingsView
+          hiddenModules={[]}
+          onVisibilityChange={vi.fn()}
+          visibilityError={false}
+          loginPendingUrl={null}
+          loginStarting={false}
+          onStartLogin={vi.fn()}
+          onCancelLogin={vi.fn()}
           overview={makeOverview(["/Docs"])}
           onSave={async () => {}}
           onResetUrl={async () => "https://cloud.example.com"}
@@ -672,6 +679,13 @@ describe("Phase 4 Docs export & print helpers", () => {
     await act(async () => {
       settingsRoot.render(
         <SettingsView
+          hiddenModules={[]}
+          onVisibilityChange={vi.fn()}
+          visibilityError={false}
+          loginPendingUrl={null}
+          loginStarting={false}
+          onStartLogin={vi.fn()}
+          onCancelLogin={vi.fn()}
           overview={baseOv}
           onSave={async () => {}}
           onResetUrl={async () => "https://cloud.example.com"}

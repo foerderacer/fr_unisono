@@ -1,4 +1,5 @@
 import {
+  Blocks,
   BookOpen,
   Check,
   Cloud,
@@ -29,6 +30,7 @@ import { InlineDeleteConfirm } from "../components/ui/InlineDeleteConfirm";
 import { Select } from "../components/ui/Select";
 import { Switch } from "../components/ui/Switch";
 import { formatIsoDateTime } from "../lib/dateFormat";
+import { getModuleIcon, MODULE_META, orderModules } from "../lib/modules";
 import { QUICK_CHAT_SHORTCUT } from "../lib/platform";
 import {
   areSingleKeyShortcutsEnabled,
@@ -57,6 +59,13 @@ import {
 
 interface SettingsViewProps {
   overview: WorkspaceOverview_Serialize;
+  hiddenModules: string[];
+  onVisibilityChange: (ids: string[]) => void;
+  visibilityError: boolean;
+  loginPendingUrl: string | null;
+  loginStarting: boolean;
+  onStartLogin: () => Promise<void>;
+  onCancelLogin: () => Promise<void>;
   onSave: (input: UpdateSettingsRequest) => Promise<void>;
   onResetUrl: () => Promise<string>;
   onSignOut: () => Promise<void>;
@@ -71,10 +80,17 @@ interface SettingsViewProps {
   banners?: React.ReactNode;
 }
 
-type SettingsSection = "connection" | "appearance" | "docs" | "mcp" | "updates";
+type SettingsSection = "connection" | "modules" | "appearance" | "docs" | "mcp" | "updates";
 
 export function SettingsView({
   overview,
+  hiddenModules,
+  onVisibilityChange,
+  visibilityError,
+  loginPendingUrl,
+  loginStarting,
+  onStartLogin,
+  onCancelLogin,
   onSave,
   onResetUrl,
   onSignOut,
@@ -134,6 +150,10 @@ export function SettingsView({
     };
   }, []);
 
+  const showDocs = !hiddenModules.includes("docs");
+  // Keep the off switch reachable while a server is running.
+  const showMcp = !hiddenModules.includes("mcp") ||
+    overview.mcpServer.enabled || overview.config.mcpServerEnabled || mcpServerEnabled;
   const anySettingsSaving = saving || savingDocsPref;
 
   useEffect(() => {
@@ -376,6 +396,7 @@ export function SettingsView({
   useEffect(() => {
     const ids: SettingsSection[] = [
       "connection",
+      "modules",
       "appearance",
       "docs",
       "mcp",
@@ -406,7 +427,7 @@ export function SettingsView({
     );
     for (const { el } of elements) observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [showDocs, showMcp]);
 
   useEffect(() => {
     const jumpTo = (id: SettingsSection) => {
@@ -429,20 +450,23 @@ export function SettingsView({
       } else if (e.key === "2") {
         e.preventDefault();
         jumpTo("appearance");
-      } else if (e.key === "3") {
+      } else if (showDocs && e.key === "3") {
         e.preventDefault();
         jumpTo("docs");
-      } else if (e.key === "4") {
+      } else if (showMcp && e.key === "4") {
         e.preventDefault();
         jumpTo("mcp");
       } else if (e.key === "5") {
         e.preventDefault();
         jumpTo("updates");
+      } else if (e.key === "6") {
+        e.preventDefault();
+        jumpTo("modules");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [showDocs, showMcp]);
 
   const sidebarNode = (
     <div className="flex h-full flex-col">
@@ -454,11 +478,14 @@ export function SettingsView({
         {(
           [
             { id: "connection", label: "Nextcloud", icon: Cloud },
+            { id: "modules", label: "Modules", icon: Blocks },
             { id: "appearance", label: "Appearance & Cache", icon: Palette },
             { id: "docs", label: "Docs & Markdown", icon: BookOpen },
             { id: "mcp", label: "Local MCP", icon: Cpu },
             { id: "updates", label: "About & Updates", icon: Info },
           ] as const
+        ).filter(({ id }) =>
+          (id !== "docs" || showDocs) && (id !== "mcp" || showMcp)
         ).map(({ id, label, icon: Icon }) => (
           <button
             key={id}
@@ -649,6 +676,84 @@ export function SettingsView({
                 </p>
               )}
             </div>
+            {overview.connectionStatus.state === "signedOut" && (
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
+                {loginPendingUrl ? (
+                  <>
+                    <span role="status">Approve sign-in in your browser.</span>
+                    <button type="button" className="underline" onClick={() => void openExternalUrl(loginPendingUrl)}>
+                      Open browser again
+                    </button>
+                    <button type="button" className="underline" onClick={() => void onCancelLogin()}>
+                      Cancel
+                    </button>
+                  </>
+                ) : nextcloudUrl.trim() !== overview.config.nextcloudUrl.trim() ? (
+                  <span>Save the new server address before signing in.</span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={loginStarting || anySettingsSaving}
+                    onClick={() => void onStartLogin()}
+                    className="rounded-md bg-[var(--accent)] px-3 py-1.5 font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                  >
+                    {loginStarting ? "Opening browser..." : "Sign in to Nextcloud"}
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section
+            id="settings-modules"
+            aria-labelledby="modules-title"
+            className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="modules-title" className="text-xs font-medium">Modules</h2>
+              <button
+                type="button"
+                disabled={hiddenModules.length === 0 && !visibilityError}
+                onClick={() => onVisibilityChange([])}
+                className="rounded px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] enabled:hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                Show all
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+              Choose what appears in your workspace on this device. Changes take effect immediately.
+              Hiding a module keeps its data and leaves background services running.
+            </p>
+            {visibilityError && (
+              <p role="alert" className="mt-2 text-xs text-[var(--status-warning-text)]">
+                Your choices could not be saved. They will apply until you close the app.
+              </p>
+            )}
+            <ul className="mt-2 divide-y divide-[var(--border-hairline)]">
+              {orderModules(overview.modules).map((mod) => {
+                const Icon = getModuleIcon(mod);
+                const label = MODULE_META[mod.id]?.label ?? mod.name;
+                const visible = !hiddenModules.includes(mod.id);
+                return (
+                  <li key={mod.id} className="flex items-center gap-3 py-1.5 text-xs">
+                    <Icon className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.5} />
+                    <span className="flex-1">{label}</span>
+                    {visible && <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                      {MODULE_META[mod.id]?.shortcut}
+                    </span>}
+                    <Switch
+                      ariaLabel={`Show ${label}`}
+                      checked={visible}
+                      onChange={(show) => {
+                        onVisibilityChange(
+                          show ? hiddenModules.filter((id) => id !== mod.id) : [...hiddenModules, mod.id],
+                        );
+                      }}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
           </section>
 
           <section
@@ -728,6 +833,7 @@ export function SettingsView({
             </div>
           </section>
 
+          {showDocs && (
           <section
             id="settings-docs"
             className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
@@ -879,7 +985,9 @@ export function SettingsView({
               </div>
             </div>
           </section>
+          )}
 
+          {showMcp && (
           <section
             id="settings-mcp"
             className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
@@ -908,6 +1016,7 @@ export function SettingsView({
               />
             </div>
           </section>
+          )}
 
           <section
             id="settings-updates"

@@ -1,22 +1,10 @@
-import {
-  Blocks,
-  BookOpen,
-  Box,
-  Cloud,
-  CloudOff,
-  Cpu,
-  Folder,
-  Landmark,
-  MessageSquare,
-  MessageSquareText,
-  Settings,
-  Workflow,
-} from "lucide-react";
+import { Cloud, CloudOff, MessageSquareText, Settings } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type {
   ModuleDescriptor,
   NextcloudConnectionStatus,
 } from "../../bindings/tauri";
+import { getModuleIcon, MODULE_META, PRIMARY_ORDER } from "../../lib/modules";
 import { NAV_MOD_KEY, QUICK_CHAT_SHORTCUT } from "../../lib/platform";
 import { handleVerticalToolbarKeyDown } from "../../lib/shortcuts";
 import { Tooltip } from "../ui/Tooltip";
@@ -32,44 +20,6 @@ interface ModuleRailProps {
   quickChatOpen: boolean;
   onSelect: (id: ActiveNavItem) => void;
   onToggleQuickChat: () => void;
-}
-
-const PRIMARY_ORDER = ["files", "docs", "finance", "slicer", "talk"] as const;
-
-const MODULE_META: Record<
-  string,
-  { label: string; shortcut?: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }> }
-> = {
-  files: { label: "Files", shortcut: `${NAV_MOD_KEY}1`, icon: Folder },
-  docs: { label: "Docs", shortcut: `${NAV_MOD_KEY}2`, icon: BookOpen },
-  finance: { label: "Finance", shortcut: `${NAV_MOD_KEY}3`, icon: Landmark },
-  slicer: { label: "3D Printing", shortcut: `${NAV_MOD_KEY}4`, icon: Box },
-  talk: { label: "Chat", shortcut: `${NAV_MOD_KEY}5`, icon: MessageSquare },
-  automation: { label: "Automations", shortcut: `${NAV_MOD_KEY}6`, icon: Workflow },
-  mcp: { label: "MCP / AI", shortcut: `${NAV_MOD_KEY}7`, icon: Cpu },
-};
-
-function getModuleIcon(mod: ModuleDescriptor) {
-  const mapped = MODULE_META[mod.id];
-  if (mapped) return mapped.icon;
-  switch (mod.icon) {
-    case "folder":
-      return Folder;
-    case "book-open":
-      return BookOpen;
-    case "wallet":
-      return Landmark;
-    case "printer":
-      return Box;
-    case "message":
-      return MessageSquare;
-    case "workflow":
-      return Workflow;
-    case "cpu":
-      return Cpu;
-    default:
-      return Blocks;
-  }
 }
 
 export function ModuleRail({
@@ -114,13 +64,10 @@ export function ModuleRail({
     };
   }, [statusPopoverOpen]);
 
-  const byId = new Map(modules.map((m) => [m.id, m]));
-  const primaryModules = PRIMARY_ORDER.map((id) => byId.get(id)).filter(
-    (m): m is ModuleDescriptor => Boolean(m),
-  );
-  const secondaryModules = modules.filter(
-    (m) => !(PRIMARY_ORDER as readonly string[]).includes(m.id),
-  );
+  const isPrimary = (mod: ModuleDescriptor) =>
+    (PRIMARY_ORDER as readonly string[]).includes(mod.id);
+  const primaryModules = modules.filter(isPrimary);
+  const secondaryModules = modules.filter((mod) => !isPrimary(mod));
 
   const connectionLabel =
     connectionStatus.state === "connected"
@@ -143,7 +90,7 @@ export function ModuleRail({
         <Tooltip label="FR Unisono" side="right">
           <button
             type="button"
-            onClick={() => onSelect("files")}
+            onClick={() => onSelect(modules[0]?.id ?? "settings")}
             aria-label="FR Unisono"
             className="mb-1.5 flex h-7 w-7 items-center justify-center overflow-hidden rounded-[7px] transition-opacity hover:opacity-90 focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
           >
@@ -156,7 +103,7 @@ export function ModuleRail({
           </button>
         </Tooltip>
 
-        {/* Primary 4 modules */}
+        {/* Primary modules */}
         <nav
           className="flex flex-col items-center gap-1"
           aria-label="Primary modules"
@@ -251,7 +198,7 @@ export function ModuleRail({
 
       {/* Bottom Utility Controls */}
       <div className="flex flex-col items-center gap-1">
-        {activeId !== "talk" && (
+        {activeId !== "talk" && modules.some((mod) => mod.id === "talk") && (
           <Tooltip
             label={quickChatOpen ? "Close quick chat" : "Quick chat drawer"}
             shortcut={QUICK_CHAT_SHORTCUT}
