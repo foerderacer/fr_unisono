@@ -580,6 +580,7 @@ export type InvoiceFields_Deserialize = {
 	structured: boolean,
 	scanned: boolean,
 	hasText: boolean,
+	currencyMismatch: boolean,
 };
 
 export type InvoiceFields_Serialize = {
@@ -597,6 +598,7 @@ export type InvoiceFields_Serialize = {
 	structured: boolean,
 	scanned: boolean,
 	hasText: boolean,
+	currencyMismatch: boolean,
 };
 
 export type InvoiceLabel = "unsorted" | "invoice" | "other";

@@ -154,6 +154,10 @@ pub fn run() {
         )
         .try_init();
 
+    // Migrate legacy Finance data before AppState opens/creates the canonical DB.
+    if let Err(err) = fr_mod_finance::FinanceLedger::migrate_legacy_data() {
+        tracing::error!("Could not migrate previous Finance data: {err}");
+    }
     let builder = specta_builder();
     let app_state = AppState::initialize();
 
@@ -168,9 +172,6 @@ pub fn run() {
         .manage(app_state)
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
-            if let Err(err) = fr_mod_finance::FinanceLedger::migrate_legacy_data() {
-                tracing::error!("Could not migrate previous Finance data: {err}");
-            }
             builder.mount_events(app);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

@@ -5,7 +5,6 @@ mod document;
 mod exchange;
 mod jev;
 mod review;
-pub(super) use decision::normalize_key;
 pub use document::InvoiceFields;
 pub use review::{CheckStatus, InvoiceCandidate, InvoiceCheck, InvoiceLabel};
 #[cfg(test)]
@@ -174,7 +173,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
         CREATE TABLE IF NOT EXISTS finance_mail_labels (
             candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
-            invoice INTEGER NOT NULL CHECK(invoice IN (0,1))
+            invoice INTEGER NOT NULL CHECK(invoice IN (0,1)),
+            kind TEXT NOT NULL DEFAULT 'ranking'
         );
         CREATE TABLE IF NOT EXISTS finance_mail_staging (
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
@@ -203,6 +203,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("body", "TEXT"),
         ("attachments_json", "TEXT"),
         ("auto_added", "INTEGER NOT NULL DEFAULT 0"),
+        ("invoice_identity", "TEXT"),
     ] {
         if !columns.iter().any(|c| c == column) {
             conn.execute(
@@ -219,6 +220,20 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         .map_err(sqlite_err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(sqlite_err)?;
+    let label_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(finance_mail_labels)")
+        .map_err(sqlite_err)?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sqlite_err)?;
+    if !label_columns.iter().any(|c| c == "kind") {
+        conn.execute(
+            "ALTER TABLE finance_mail_labels ADD COLUMN kind TEXT NOT NULL DEFAULT 'ranking'",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
     if !staging_columns.iter().any(|c| c == "next_try") {
         conn.execute(
             "ALTER TABLE finance_mail_staging ADD COLUMN next_try INTEGER",
@@ -253,8 +268,8 @@ pub(super) fn resolve(conn: &Connection, scope: &str, id: &str, decision: &str) 
         // automatic additions must never bootstrap their own trust history.
         // The caller's ledger transaction rolls this example back if saving fails.
         conn.execute(
-            "INSERT INTO finance_mail_labels(candidate,invoice) VALUES (?1,1)
-             ON CONFLICT(candidate) DO NOTHING",
+            "INSERT INTO finance_mail_labels(candidate,invoice,kind) VALUES (?1,1,'accepted')
+             ON CONFLICT(candidate) DO UPDATE SET invoice=1,kind='accepted'",
             [id],
         )
         .map_err(sqlite_err)?;
@@ -295,8 +310,9 @@ fn migrate_legacy_jev_key(scope: &str) {
         if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID)
             && let Ok(key) = entry.get_password()
         {
-            let _ = scoped.set_password(&key);
-            let _ = entry.delete_credential();
+            if scoped.set_password(&key).is_ok() {
+                let _ = entry.delete_credential();
+            }
             return;
         }
     }
@@ -379,7 +395,26 @@ impl FinanceLedger {
         if input.id.is_some() || input.kind != FinanceEntryKind::Invoice {
             return Err(invalid("Review the message as a new invoice."));
         }
-        self.save_entry(scope, input, Some((candidate, false)))
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT invoice_identity FROM finance_candidates WHERE scope=?1 AND id=?2",
+                params![scope, candidate],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .flatten();
+        drop(db);
+        let identity = stored.or_else(|| {
+            let number = input
+                .description
+                .split("Invoice ")
+                .nth(1)
+                .and_then(|s| s.split(" · ").next());
+            decision::invoice_key(Some(&input.vendor), number)
+        });
+        self.save_entry(scope, input, Some((candidate, false, identity)))
     }
 
     pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {
@@ -420,12 +455,12 @@ impl FinanceLedger {
                 }
                 login.server = exchange::origin(&login.server).map_err(invalid)?;
                 login.username = login.username.trim().to_owned();
-                migrate_legacy_jev_key(scope);
                 if login.username.is_empty() || login.password.is_empty() {
                     return Err(invalid("Enter the team mailbox login and password."));
                 }
                 // Validate before persisting either the login or the first batch.
                 let page = exchange::read(&login, "").map_err(invalid)?;
+                migrate_legacy_jev_key(scope);
                 let credential = login.credential(scope)?;
                 credential
                     .set_password(&login.password)

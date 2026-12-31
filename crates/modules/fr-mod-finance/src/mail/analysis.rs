@@ -3,8 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use chrono::Utc;
 use fr_core::{FrError, Result};
+use fr_storage::{CloudPath, LocalFsBackend, StorageBackend};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -85,10 +87,10 @@ impl FinanceLedger {
                 "SELECT id,mailbox,message_id,sender,subject,received,coalesce(body,''),
                         coalesce(attachments_json,'')
                  FROM finance_mail_staging
-                 WHERE scope=?1 AND done=0
+                 WHERE scope=?1 AND mailbox=?2 AND done=0
                    AND (next_try IS NULL OR next_try <= unixepoch())
                  ORDER BY coalesce(next_try,0), received DESC, id
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
@@ -131,9 +133,8 @@ impl FinanceLedger {
                     || fields.gross_cents.is_some()
                     || fields.iban.is_some()
                     || fields.recipient.is_some();
-                let jev_invoice = !local_invoice
-                    && financial_clue
-                    && jev_key.as_deref().is_some_and(|key| {
+                let jev_result = if !local_invoice && financial_clue {
+                    jev_key.as_deref().map(|key| {
                         let state = jev::state_text(
                             &fields,
                             &item.subject,
@@ -141,10 +142,19 @@ impl FinanceLedger {
                             &item.body,
                             &document_text,
                         );
-                        jev::classify(&state, key).ok().is_some_and(|v| {
-                            v.kind == DocumentKind::Invoice && v.probability >= 0.8
-                        })
-                    });
+                        jev::classify(&state, key)
+                    })
+                } else {
+                    None
+                };
+                let mut jev_invoice = false;
+                match jev_result {
+                    Some(Ok(v)) => {
+                        jev_invoice = v.kind == DocumentKind::Invoice && v.probability >= 0.8
+                    }
+                    Some(Err(_)) => retry_later = true,
+                    None => (),
+                }
                 if local_invoice || jev_invoice {
                     let reason = if fields.structured {
                         "Structured e-invoice found inside attachment"
@@ -238,9 +248,9 @@ impl FinanceLedger {
                 "SELECT id,message_id,sender,subject,received,coalesce(body,''),
                         coalesce(attachments_json,'')
                  FROM finance_candidates
-                 WHERE scope=?1 AND decision IS NULL AND analysis_state IS NULL
+                 WHERE scope=?1 AND mailbox=?2 AND decision IS NULL AND analysis_state IS NULL
                  ORDER BY (reason LIKE 'Attachment · %') DESC, received DESC, id
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
@@ -447,12 +457,29 @@ impl FinanceLedger {
 
         if assessment.auto_add {
             let req = pending_entry_request(&item, &analysis.fields);
-            match self.save_entry(scope, req, Some((&item.id, true))) {
+            match self.save_entry(
+                scope,
+                req,
+                Some((
+                    &item.id,
+                    true,
+                    decision::invoice_key(
+                        analysis.fields.vendor.as_deref(),
+                        analysis.fields.invoice_number.as_deref(),
+                    ),
+                )),
+            ) {
                 Ok(entry) => {
                     let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = db.execute(
-                        "UPDATE finance_candidates SET auto_added=1 WHERE id=?1",
-                        [item.id],
+                        "UPDATE finance_candidates SET auto_added=1,invoice_identity=?2 WHERE id=?1",
+                        params![
+                            item.id,
+                            decision::invoice_key(
+                                analysis.fields.vendor.as_deref(),
+                                analysis.fields.invoice_number.as_deref()
+                            )
+                        ],
                     );
                     return Some(entry.id);
                 }
@@ -499,12 +526,27 @@ impl FinanceLedger {
 
     /// Resolve the cached original path for a candidate belonging to `scope`.
     pub fn cached_candidate_path(&self, scope: &str, candidate_id: &str) -> Result<String> {
+        let (server, username): (String, String) = {
+            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            db.query_row(
+                "SELECT server,username FROM finance_mail WHERE scope=?1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sqlite_err)?
+        };
+        let mailbox = MailLogin {
+            server,
+            username,
+            password: String::new(),
+        }
+        .key(scope);
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let path: Option<String> = db
             .query_row(
                 "SELECT attachment_path FROM finance_candidates
-                 WHERE id=?1 AND scope=?2 AND decision IS NULL",
-                params![candidate_id, scope],
+                 WHERE id=?1 AND scope=?2 AND mailbox=?3 AND decision IS NULL",
+                params![candidate_id, scope, mailbox],
                 |r| r.get(0),
             )
             .optional()
@@ -544,27 +586,42 @@ struct AnalysisRecord<'a> {
     attachment_name: Option<&'a str>,
 }
 
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(f),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(f),
+    }
+}
+
 fn read_in_cache(root: &Path, raw: &str) -> Result<Vec<u8>> {
     let root = std::fs::canonicalize(root)?;
     let path = std::fs::canonicalize(raw)
         .map_err(|_| FrError::InvalidInput("The cached attachment is not available.".into()))?;
-    if !path.starts_with(&root)
-        || !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "pdf" | "xml" | "txt"))
-    {
-        return Err(FrError::InvalidInput(
-            "The cached attachment is not available.".into(),
-        ));
-    }
-    let size = std::fs::metadata(&path)?.len();
-    if size > MAX_CACHE_BYTES as u64 {
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| FrError::InvalidInput("The cached attachment is not available.".into()))?;
+    let name = relative
+        .to_str()
+        .filter(|s| !s.contains(['/', '\\']))
+        .filter(|s| {
+            s.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "xml" | "txt")
+            })
+        })
+        .ok_or_else(|| FrError::InvalidInput("The cached attachment is not available.".into()))?;
+    let backend = LocalFsBackend::new(&root);
+    let cloud = CloudPath::parse(&format!("/{name}"))?;
+    let entry = block_on(backend.stat(&cloud))?;
+    if entry.size > MAX_CACHE_BYTES as u64 {
         return Err(FrError::InvalidInput(
             "The attachment is too large to preview here.".into(),
         ));
     }
-    Ok(std::fs::read(&path)?)
+    Ok(block_on(backend.read(&cloud))?.0.to_vec())
 }
 
 fn kind_label(kind: DocumentKind) -> &'static str {
@@ -618,59 +675,42 @@ fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBu
         .take(80)
         .collect();
     let file = format!("{}_{}", id.chars().take(36).collect::<String>(), safe);
-    let path = dir.join(if file.ends_with('.') || safe.is_empty() {
+    let file = if file.ends_with('.') || safe.is_empty() {
         format!("{file}.bin")
     } else {
         file
-    });
-    fs::write(&path, data)?;
-    Ok(path)
+    };
+    let root = std::fs::canonicalize(dir)?;
+    let cloud = CloudPath::parse(&format!("/{file}"))?;
+    block_on(LocalFsBackend::new(&root).create_new(&cloud, Bytes::copy_from_slice(data)))?;
+    Ok(root.join(file))
 }
 
 fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
     let mut history = decision::History::default();
-    let mut stmt = db
-        .prepare(
-            "SELECT vendor,description FROM finance_entries
-             WHERE account_scope=?1 AND kind='invoice'",
-        )
-        .ok();
-    if let Some(stmt) = stmt.as_mut()
-        && let Ok(rows) = stmt.query_map([scope], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
+    // Ledger entries provide duplicate keys only, never supplier/IBAN trust.
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT invoice_identity FROM finance_entries
+         WHERE account_scope=?1 AND kind='invoice' AND invoice_identity IS NOT NULL",
+    ) && let Ok(rows) = stmt.query_map([scope], |r| r.get::<_, String>(0))
     {
-        for row in rows.flatten() {
-            let key = decision::normalize_key(&row.0);
-            if !key.is_empty() {
-                history.vendors.insert(key);
-            }
-            let number = row
-                .1
-                .split("Invoice ")
-                .nth(1)
-                .and_then(|s| s.split(" · ").next());
-            if let Some(key) = decision::invoice_key(Some(&row.0), number) {
-                history.invoice_keys.insert(key);
-            }
+        for identity in rows.flatten() {
+            history.invoice_keys.insert(identity);
         }
     }
-    // Only explicitly verified examples (auto-added or labeled as invoices) may
-    // establish supplier and bank-account trust, in deterministic date order.
-    let mut stmt = db.prepare(
+    // Only explicitly accepted invoices in the active mailbox establish supplier
+    // and bank-account trust, in deterministic date order.
+    if let Ok(mut stmt) = db.prepare(
         "SELECT c.sender,c.analysis_json,c.fingerprint FROM finance_candidates c
-             JOIN finance_mail_labels l ON l.candidate=c.id AND l.invoice=1
-             WHERE c.scope=?1 ORDER BY c.received ASC,c.id",
-    );
-    if let Ok(stmt) = stmt.as_mut()
-        && let Ok(rows) = stmt.query_map([scope], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })
-    {
+         JOIN finance_mail_labels l ON l.candidate=c.id AND l.kind='accepted'
+         WHERE c.scope=?1 AND c.mailbox=?2 ORDER BY c.received ASC,c.id",
+    ) && let Ok(rows) = stmt.query_map(params![scope, mailbox], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    }) {
         for row in rows.flatten() {
             let vendor_key = decision::normalize_key(&row.0);
             if !vendor_key.is_empty() {
@@ -783,6 +823,34 @@ mod tests {
         ];
         assert_eq!(best_attachment(&files).unwrap().id, "2");
         assert!(best_attachment(&[]).is_none());
+    }
+
+    #[test]
+    fn worker_queries_only_return_the_active_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+        let db = ledger.conn.lock().unwrap();
+        for (mailbox, msg) in [("box-a", "m1"), ("box-b", "m2")] {
+            db.execute(
+                "INSERT INTO finance_candidates (id,scope,mailbox,message_id,sender,subject,received,reason,analysis_state)
+                 VALUES (?1,'scope',?2,?3,'s','Invoice','2026-01-01','Invoice wording in the subject',NULL)",
+                params![format!("c-{msg}"), mailbox, msg],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO finance_mail_staging (id,scope,mailbox,message_id,sender,subject,received,attachments_json)
+                 VALUES (?1,'scope',?2,?3,'s','Hello','2026-01-01','[]')",
+                params![format!("s-{msg}"), mailbox, msg],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let pending = ledger.pending_candidates("scope", "box-a", 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "c-m1");
+        let staged = ledger.staged_candidates("scope", "box-b", 10).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].id, "s-m2");
     }
 
     #[test]

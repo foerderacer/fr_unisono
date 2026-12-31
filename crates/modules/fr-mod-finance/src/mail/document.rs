@@ -56,6 +56,7 @@ pub struct InvoiceFields {
     pub structured: bool,
     pub scanned: bool,
     pub has_text: bool,
+    pub currency_mismatch: bool,
 }
 
 impl InvoiceFields {
@@ -236,7 +237,17 @@ fn pdf_text(bytes: &[u8]) -> Option<String> {
         }
     }
     drop(stdout);
-    let status = child.lock().unwrap().wait().ok();
+    let mut status = None;
+    while status.is_none() {
+        if let Ok(mut guard) = child.lock()
+            && let Ok(finished) = guard.try_wait()
+        {
+            status = finished;
+        }
+        if status.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let _ = writer.join();
     {
         let (lock, cvar) = &*done;
@@ -508,6 +519,17 @@ fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
     f.net_cents = net;
     let (vat, vat_currency) = find_amount(text, &["umsatzsteuer", "mwst", "vat", "tax amount"]);
     f.vat_cents = vat;
+    let currencies: Vec<String> = [
+        gross_currency.clone(),
+        net_currency.clone(),
+        vat_currency.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    f.currency_mismatch = currencies
+        .iter()
+        .any(|c| currencies.first().is_some_and(|first| first != c));
     f.currency = gross_currency
         .or(net_currency)
         .or(vat_currency)
@@ -726,7 +748,13 @@ fn find_amount_filtered(
         }
         for cap in re.captures_iter(line) {
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
-            if let Some(cents) = parse_cents(raw) {
+            if let Some(mut cents) = parse_cents(raw) {
+                if cap
+                    .get(1)
+                    .is_some_and(|m| m.as_str().trim_start().starts_with('-'))
+                {
+                    cents = -cents;
+                }
                 let currency = cap
                     .get(1)
                     .map(|m| {
@@ -887,6 +915,27 @@ mod tests {
             "sales@example.org",
         );
         assert_eq!(f.recipient.as_deref(), Some("FördeRacer"));
+
+        let prefixed = "Rechnungsadresse: FördeRacer\nGesamtbetrag: -EUR 119.00\nNettobetrag: -EUR 100.00\nUmsatzsteuer: -EUR 19.00";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            prefixed.as_bytes(),
+            "",
+            "sales@example.org",
+        );
+        assert_eq!(f.gross_cents, Some(-11900));
+        assert_eq!(f.net_cents, Some(-10000));
+
+        let mixed = "Rechnungsadresse: FördeRacer\nNettobetrag: 100.00 EUR\nUmsatzsteuer: 19.00 USD\nGesamtbetrag: 119.00 EUR";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            mixed.as_bytes(),
+            "",
+            "sales@example.org",
+        );
+        assert!(f.currency_mismatch);
     }
 
     #[test]

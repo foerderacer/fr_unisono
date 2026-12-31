@@ -40,15 +40,19 @@ export function InvoiceInbox({ editing, onReview }: {
     URL.revokeObjectURL(preview?.url ?? "");
   }, [preview]);
 
-  const close = useCallback(() => {
+  const closePreview = useCallback(() => {
     previewGeneration.current++;
     setPreview((old) => {
       if (old) URL.revokeObjectURL(old.url);
       return null;
     });
     setPreviewBusy(false);
-    setOpen(false);
   }, []);
+
+  const close = useCallback(() => {
+    closePreview();
+    setOpen(false);
+  }, [closePreview]);
 
   const showPdf = useCallback(async (item: InvoiceCandidate) => {
     if (!item.attachmentPath) return;
@@ -292,7 +296,7 @@ export function InvoiceInbox({ editing, onReview }: {
                         <div className="overflow-hidden rounded border border-[var(--border-strong)]">
                           <div className="flex items-center justify-between gap-2 bg-[var(--bg-sidebar)] px-2 py-1">
                             <span className="truncate">{item.attachmentName || "Invoice PDF"}</span>
-                            <button className={button} onClick={() => setPreview(null)}>Close preview</button>
+                            <button className={button} onClick={closePreview}>Close preview</button>
                           </div>
                           <iframe title="Invoice PDF preview" src={preview.url} className="h-[480px] w-full bg-white" />
                         </div>

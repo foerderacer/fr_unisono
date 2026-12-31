@@ -193,15 +193,24 @@ impl FinanceLedger {
         };
         let src = Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sqlite_err)?;
-        if let Some(parent) = canonical.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut dst = Connection::open(&canonical).map_err(sqlite_err)?;
-        rusqlite::backup::Backup::new(&src, &mut dst)
+        let Some(parent) = canonical.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(parent)?;
+        let temp = parent.join(format!("finance.migrate-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        let mut dst = Connection::open(&temp).map_err(sqlite_err)?;
+        let result = rusqlite::backup::Backup::new(&src, &mut dst)
             .and_then(|backup| {
                 backup.run_to_completion(100, std::time::Duration::from_millis(10), None)
             })
-            .map_err(sqlite_err)?;
+            .map_err(sqlite_err);
+        drop(dst);
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        std::fs::rename(&temp, &canonical)?;
         Ok(())
     }
 
@@ -319,7 +328,7 @@ impl FinanceLedger {
         &self,
         account_scope: &str,
         req: UpsertFinanceEntryRequest,
-        candidate: Option<(&str, bool)>,
+        candidate: Option<(&str, bool, Option<String>)>,
     ) -> Result<FinanceEntry> {
         let vendor = req.vendor.trim().to_owned();
         if vendor.is_empty() || vendor.chars().count() > MAX_VENDOR_LEN {
@@ -377,14 +386,10 @@ impl FinanceLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = conn.transaction().map_err(sqlite_err)?;
-        let invoice_number = description
-            .split("Invoice ")
-            .nth(1)
-            .and_then(|s| s.split(" · ").next())
-            .filter(|s| s.len() >= 2);
-        let invoice_identity =
-            invoice_number.map(|number| format!("{}\0{number}", mail::normalize_key(&vendor)));
-        if let Some((candidate, auto)) = candidate {
+        let invoice_identity = candidate
+            .as_ref()
+            .and_then(|(_, _, identity)| identity.clone());
+        if let Some((candidate, auto, _)) = candidate {
             // Re-check normalized identity inside the insert transaction so two
             // workers cannot add the same supplier + invoice number concurrently.
             if let Some(identity) = &invoice_identity {
