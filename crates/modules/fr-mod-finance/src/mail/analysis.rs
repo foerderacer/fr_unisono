@@ -142,7 +142,7 @@ impl FinanceLedger {
         let mut promoted = false;
         let mut retry_later = false;
         let candidates = supported_attachments(&attachments);
-        for att in candidates.iter().take(5) {
+        for att in candidates.iter() {
             match exchange::attachment(login, &att.id) {
                 Ok(bytes) => {
                     let (fields, document_text) = document::parse_attachment(
@@ -328,17 +328,24 @@ impl FinanceLedger {
         let mut body = item.body.clone();
         if attachments.is_empty() && !item.message_id.is_empty() {
             // Older candidates were stored before attachment metadata was cached.
-            if let Ok(fresh) = exchange::message(login, &item.message_id) {
-                attachments = fresh.attachments;
-                if !fresh.body.is_empty() {
-                    body = fresh.body;
+            match exchange::message(login, &item.message_id) {
+                Ok(fresh) => {
+                    attachments = fresh.attachments;
+                    if !fresh.body.is_empty() {
+                        body = fresh.body;
+                    }
+                    let json = serde_json::to_string(&attachments).unwrap_or_default();
+                    let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = db.execute(
+                        "UPDATE finance_candidates SET attachments_json=?2, body=?3 WHERE id=?1",
+                        params![item.id, json, body.chars().take(4000).collect::<String>()],
+                    );
                 }
-                let json = serde_json::to_string(&attachments).unwrap_or_default();
-                let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db.execute(
-                    "UPDATE finance_candidates SET attachments_json=?2, body=?3 WHERE id=?1",
-                    params![item.id, json, body.chars().take(4000).collect::<String>()],
-                );
+                Err(problem) if problem == exchange::AUTH => {
+                    self.pause_on_auth(scope, exchange::AUTH);
+                    return None;
+                }
+                Err(_) => (),
             }
         }
         let chosen = choose_attachment(&attachments, item.attachment_id.as_deref());
@@ -387,11 +394,11 @@ impl FinanceLedger {
 
         let mut jev_override = None;
         let mut jev_failed = false;
-        if let Some(key) = jev_api_key(scope).ok().flatten() {
+        {
             let state =
                 jev::state_text(&fields, &item.subject, &item.sender, &body, &document_text);
-            match jev::classify(&state, &key) {
-                Ok(verdict) => {
+            match super::classify_with_consent(scope, |key| jev::classify(&state, key)) {
+                Some(Ok(verdict)) => {
                     let confident = verdict.probability >= 0.8;
                     let status = if confident && verdict.kind == DocumentKind::Invoice {
                         CheckStatus::Pass
@@ -426,7 +433,7 @@ impl FinanceLedger {
                         });
                     }
                 }
-                Err(problem) => {
+                Some(Err(problem)) => {
                     jev_failed = true;
                     checks.push(InvoiceCheck {
                         name: "Jev classification".into(),
@@ -434,6 +441,7 @@ impl FinanceLedger {
                         detail: problem,
                     });
                 }
+                None => (),
             }
         }
         if let Some(kind) = jev_override {
@@ -593,7 +601,7 @@ impl FinanceLedger {
             .ok_or_else(|| FrError::InvalidInput("The cached attachment is not available.".into()))
     }
 
-    fn store_analysis(&self, scope: &str, candidate: &str, record: AnalysisRecord<'_>) {
+    pub(super) fn store_analysis(&self, scope: &str, candidate: &str, record: AnalysisRecord<'_>) {
         let Ok(json) = serde_json::to_string(record.analysis) else {
             return;
         };
@@ -620,12 +628,12 @@ impl FinanceLedger {
     }
 }
 
-struct AnalysisRecord<'a> {
-    state: &'a str,
-    analysis: &'a StoredAnalysis,
-    fingerprint: Option<&'a str>,
-    attachment_path: Option<&'a str>,
-    attachment_name: Option<&'a str>,
+pub(super) struct AnalysisRecord<'a> {
+    pub(super) state: &'a str,
+    pub(super) analysis: &'a StoredAnalysis,
+    pub(super) fingerprint: Option<&'a str>,
+    pub(super) attachment_path: Option<&'a str>,
+    pub(super) attachment_name: Option<&'a str>,
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -827,7 +835,7 @@ fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
                     history.vendors.insert(key.clone());
                     if let Some(iban) = &analysis.fields.iban {
                         let compact: String = iban.chars().filter(|c| !c.is_whitespace()).collect();
-                        history.vendor_ibans.entry(key).or_insert(compact);
+                        history.vendor_ibans.insert(key, compact);
                     }
                 }
             }
@@ -925,22 +933,25 @@ mod tests {
         let files = vec![
             Attachment {
                 id: "cover".into(),
-                name: "a.pdf".into(),
+                name: "invoice.pdf".into(),
                 content_type: "application/pdf".into(),
             },
             Attachment {
                 id: "invoice".into(),
-                name: "b.pdf".into(),
+                name: "z.pdf".into(),
                 content_type: "application/pdf".into(),
             },
         ];
+        // Without a preferred ID, the invoice-worded first attachment wins.
+        assert_eq!(best_attachment(&files).unwrap().id, "cover");
+        // Recall's preferred ID must override that choice and select the later attachment.
         assert_eq!(
             choose_attachment(&files, Some("invoice")).unwrap().id,
             "invoice"
         );
         assert_eq!(
             choose_attachment(&files, Some("missing")).unwrap().id,
-            "invoice"
+            "cover"
         );
     }
 
@@ -985,6 +996,79 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn newest_accepted_iban_is_trusted_for_the_supplier() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+        let old_iban = "DE89370400440532013000";
+        let new_iban = "DE02120300000000202051";
+        {
+            let db = ledger.conn.lock().unwrap();
+            for (id, received, iban) in [
+                ("c-old", "2025-01-01", old_iban),
+                ("c-new", "2026-01-01", new_iban),
+            ] {
+                let analysis = StoredAnalysis {
+                    score: 100,
+                    checks: Vec::new(),
+                    summary: "Accepted".into(),
+                    auto_add: false,
+                    fields: InvoiceFields {
+                        vendor: Some("Example GmbH".into()),
+                        invoice_number: Some(format!("RE-{id}")),
+                        iban: Some(iban.into()),
+                        ..Default::default()
+                    },
+                };
+                let json = serde_json::to_string(&analysis).unwrap();
+                db.execute(
+                    "INSERT INTO finance_candidates
+                     (id,scope,mailbox,message_id,sender,subject,received,reason,analysis_json)
+                     VALUES (?1,'a','box',?1,'Example GmbH','Rechnung',?2,'Attachment',?3)",
+                    params![id, received, json],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO finance_mail_labels(candidate,invoice,kind) VALUES (?1,1,'accepted')",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        let history = {
+            let db = ledger.conn.lock().unwrap();
+            history(&db, "a", "box")
+        };
+        assert_eq!(
+            history
+                .vendor_ibans
+                .get(&decision::normalize_key("Example GmbH"))
+                .map(String::as_str),
+            Some(new_iban)
+        );
+        let mut base = decision::History::default();
+        base.vendors.insert(decision::normalize_key("Example GmbH"));
+        base.vendor_ibans
+            .insert(decision::normalize_key("Example GmbH"), new_iban.into());
+        let mut fields = InvoiceFields {
+            invoice_number: Some("RE-3".into()),
+            vendor: Some("Example GmbH".into()),
+            recipient: Some("FördeRacer".into()),
+            net_cents: Some(20000),
+            vat_cents: Some(3800),
+            gross_cents: Some(23800),
+            currency: Some("EUR".into()),
+            due_date: Some("2026-12-15".into()),
+            iban: Some(new_iban.into()),
+            kind: document::DocumentKind::Invoice,
+            structured: true,
+            ..Default::default()
+        };
+        assert!(decision::assess(&fields, &base).auto_add);
+        fields.iban = Some(old_iban.into());
+        assert!(!decision::assess(&fields, &base).auto_add);
     }
 
     #[test]

@@ -332,7 +332,7 @@ export function InvoiceInbox({ editing, onReview }: {
                         {item.label !== "invoice" && (
                           <button className={button} disabled={busy} onClick={() => void update({ label: { id: item.id, label: "invoice" } })}>Mark as invoice</button>
                         )}
-                        {item.label !== "other" && <button className={primary} disabled={busy} onClick={() => {
+                        {item.label !== "other" && <button className={primary} disabled={busy || !item.assessment} title={!item.assessment ? "Waiting for automatic verification" : undefined} onClick={() => {
                           close();
                           onReview(item);
                         }}>Review invoice</button>}

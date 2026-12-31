@@ -140,6 +140,15 @@ fn accepting_requires_a_valid_new_invoice_and_is_atomic() {
     let ledger = FinanceLedger::open(":memory:").unwrap();
     ledger.save_page("a", &login(), page()).unwrap();
     let id = &ledger.mail_review("a").unwrap().candidates[0].id;
+    ledger
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE finance_candidates SET analysis_state='done' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
     let mut input = UpsertFinanceEntryRequest {
         id: None,
         kind: FinanceEntryKind::Invoice,
@@ -185,28 +194,19 @@ fn manual_acceptance_uses_stored_invoice_identity_not_subject_text() {
     batch.messages = (0..2)
         .map(|i| Message {
             id: format!("neutral-{i}"),
-            subject: "Unterlagen".into(),
-            body: "Anbei die Unterlagen.".into(),
+            subject: if i == 0 {
+                "Unterlagen".into()
+            } else {
+                "Fwd: Unterlagen".into()
+            },
+            body: "Anbei die Rechnung.".into(),
             ..Default::default()
         })
         .collect();
-    // Insert candidates directly with neutral reasons and identical extracted identity.
-    {
-        let db = ledger.conn.lock().unwrap();
-        for i in 0..2 {
-            db.execute(
-                "INSERT INTO finance_candidates
-                 (id,scope,mailbox,message_id,sender,subject,received,reason,invoice_identity)
-                 VALUES (?1,'a','box',?2,'Example GmbH','Unterlagen','2026-01-01','Email text',?3)",
-                params![
-                    format!("c-{i}"),
-                    format!("neutral-{i}"),
-                    "examplegmbh\0RE-99"
-                ],
-            )
-            .unwrap();
-        }
-    }
+    ledger.save_page("a", &login(), batch).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 2);
+    // Before analysis, saving via the review path is blocked.
     let input = UpsertFinanceEntryRequest {
         id: None,
         kind: FinanceEntryKind::Invoice,
@@ -219,8 +219,47 @@ fn manual_acceptance_uses_stored_invoice_identity_not_subject_text() {
         status: FinanceEntryStatus::Pending,
         cloud_file_path: None,
     };
-    ledger.accept_invoice("a", "c-0", input.clone()).unwrap();
-    assert!(ledger.accept_invoice("a", "c-1", input).is_err());
+    assert!(
+        ledger
+            .accept_invoice("a", &review.candidates[0].id, input.clone())
+            .is_err()
+    );
+
+    // Both messages are analyzed as the same supplier + invoice number.
+    for candidate in &review.candidates {
+        ledger.store_analysis(
+            "a",
+            &candidate.id,
+            super::analysis::AnalysisRecord {
+                state: "done",
+                analysis: &super::StoredAnalysis {
+                    score: 90,
+                    checks: Vec::new(),
+                    summary: "Review required".into(),
+                    auto_add: false,
+                    fields: InvoiceFields {
+                        invoice_number: Some("RE-99".into()),
+                        vendor: Some("Example GmbH".into()),
+                        gross_cents: Some(11900),
+                        currency: Some("EUR".into()),
+                        kind: crate::mail::document::DocumentKind::Invoice,
+                        ..Default::default()
+                    },
+                },
+                fingerprint: None,
+                attachment_path: None,
+                attachment_name: None,
+            },
+        );
+    }
+    ledger
+        .accept_invoice("a", &review.candidates[0].id, input.clone())
+        .unwrap();
+    assert!(
+        ledger
+            .accept_invoice("a", &review.candidates[1].id, input)
+            .is_err()
+    );
     assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
 }
 

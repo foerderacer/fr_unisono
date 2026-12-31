@@ -190,8 +190,8 @@ impl FinanceLedger {
         Self::migrate_legacy_from(&legacy, &Self::default_db_path()?)
     }
 
-    /// Backs up `legacy` into `canonical` atomically; a failure leaves `canonical`
-    /// absent so the next startup can retry.
+    /// Backs up `legacy` into `canonical` atomically; all cache work is completed
+    /// and verified before publishing the database so failures can retry cleanly.
     pub fn migrate_legacy_from(legacy: &Path, canonical: &Path) -> Result<()> {
         if canonical.exists() {
             return Ok(());
@@ -210,43 +210,49 @@ impl FinanceLedger {
                 backup.run_to_completion(100, std::time::Duration::from_millis(10), None)
             })
             .map_err(sqlite_err);
-        drop(dst);
         if let Err(err) = result {
+            drop(dst);
             let _ = std::fs::remove_file(&temp);
             return Err(err);
         }
-        std::fs::rename(&temp, canonical)?;
-        // Point cached originals at the new cache root and copy them over.
+        // Rewrite absolute paths to cached originals and copy them into the new
+        // cache root while the database is still unpublished.
         let legacy_cache = legacy.parent().map(|p| p.join("invoice_attachments"));
         let canonical_cache = canonical.parent().map(|p| p.join("invoice_attachments"));
         if let (Some(from), Some(to)) = (legacy_cache, canonical_cache)
             && from.is_dir()
         {
-            std::fs::create_dir_all(&to)?;
-            let migrated = Connection::open(canonical).map_err(sqlite_err)?;
-            let paths: Vec<String> = migrated
+            let paths: Vec<String> = dst
                 .prepare(
                     "SELECT attachment_path FROM finance_candidates WHERE attachment_path IS NOT NULL",
                 )
                 .map_err(sqlite_err)?
                 .query_map([], |r| r.get(0))
                 .map_err(sqlite_err)?
-                .filter_map(std::result::Result::ok)
-                .collect();
+                .collect::<rusqlite::Result<_>>()
+                .map_err(sqlite_err)?;
+            std::fs::create_dir_all(&to)?;
             for old_path in paths {
-                if let Ok(relative) = Path::new(&old_path).strip_prefix(&from)
-                    && let Some(new_path) = to.join(relative).to_str()
-                {
-                    if Path::new(&old_path).exists() {
-                        let _ = std::fs::copy(&old_path, new_path);
-                    }
-                    let _ = migrated.execute(
+                let relative = Path::new(&old_path).strip_prefix(&from).map_err(|_| {
+                    FrError::Other(format!("unexpected legacy attachment path: {old_path}"))
+                })?;
+                let new_path = to.join(relative);
+                std::fs::copy(&old_path, &new_path)?;
+                let updated = dst
+                    .execute(
                         "UPDATE finance_candidates SET attachment_path=?1 WHERE attachment_path=?2",
-                        params![new_path, old_path],
-                    );
+                        params![new_path.to_string_lossy().as_ref(), old_path],
+                    )
+                    .map_err(sqlite_err)?;
+                if updated == 0 {
+                    return Err(FrError::Other(
+                        "failed to update migrated attachment path".into(),
+                    ));
                 }
             }
         }
+        drop(dst);
+        std::fs::rename(&temp, canonical)?;
         Ok(())
     }
 

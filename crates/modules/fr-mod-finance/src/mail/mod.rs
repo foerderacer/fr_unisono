@@ -56,7 +56,7 @@ pub struct MailReview {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredAnalysis {
+pub(super) struct StoredAnalysis {
     score: i32,
     checks: Vec<InvoiceCheck>,
     summary: String,
@@ -244,6 +244,19 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+static JEV_REQUEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes Jev uploads with key withdrawal so removing the key cannot race
+/// with a classification request that already read it.
+pub(super) fn classify_with_consent<T, F>(scope: &str, classify: F) -> Option<T>
+where
+    F: FnOnce(&str) -> T,
+{
+    let _guard = JEV_REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = jev_api_key(scope).ok().flatten()?;
+    Some(classify(&key))
+}
+
 pub(super) fn invoice_identity(vendor: Option<&str>, number: Option<&str>) -> Option<String> {
     decision::invoice_key(vendor, number)
 }
@@ -378,6 +391,23 @@ impl FinanceLedger {
         if input.id.is_some() || input.kind != FinanceEntryKind::Invoice {
             return Err(invalid("Review the message as a new invoice."));
         }
+        let state: Option<String> = self
+            .conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query_row(
+                "SELECT analysis_state FROM finance_candidates WHERE scope=?1 AND id=?2",
+                params![scope, candidate],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .flatten();
+        if state.as_deref() != Some("done") {
+            return Err(invalid(
+                "Wait for automatic verification before saving this message.",
+            ));
+        }
         self.save_entry(scope, input, Some((candidate, false)))
     }
 
@@ -393,6 +423,7 @@ impl FinanceLedger {
             }
             MailAction::Check => self.scan_inbox(scope, true),
             MailAction::SetJevKey(api_key) => {
+                let _guard = JEV_REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let api_key = api_key.trim().to_owned();
                 if api_key.len() < 16 || api_key.bytes().any(|b| b.is_ascii_control()) {
                     return Err(invalid("Enter a valid TypeSafe API key."));
@@ -408,6 +439,7 @@ impl FinanceLedger {
                 Ok(())
             }
             MailAction::ClearJevKey => {
+                let _guard = JEV_REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
                     if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID) {
                         let _ = entry.delete_credential();
