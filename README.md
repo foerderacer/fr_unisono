@@ -8,7 +8,7 @@ Cross-platform desktop workspace (**Windows** & **macOS**) built with **Rust** a
 - **File Workspace:** Browse, pin folders, edit Markdown (`.md`), and preview videos, images, vector files, PDFs, and SolidWorks files.
 - **Native Nextcloud Talk:** Team group chat with zero-copy cloud file references and offline SQLite caching.
 - **3D Printing Slicer (Prusa MK3S):** Arrange multiple STL/3MF parts on a 250×210×210 mm build plate, choose Material + Rigidity + Quality, and export `.gcode` via headless PrusaSlicer CLI.
-- **Modular Architecture:** Extensible workspace shell hosting Files, Talk, 3D Slicer, Finance, Automation Workflows, and MCP / AI.
+- In **Settings > Modules**, show or hide Files, Docs, Finance, 3D Printing, Chat, Automations, and MCP / AI. This device remembers your choices. Hidden modules lose their navigation buttons and shortcuts. Settings stays available so you can sign in or choose **Show all**. Hiding a module preserves its data and leaves background services and write approvals in place.
 - **Dual MCP Support:** Built-in local MCP Server (`127.0.0.1`, off by default) and MCP Client capabilities.
 
 ## Workspace Layout

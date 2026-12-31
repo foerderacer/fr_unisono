@@ -46,7 +46,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
   }
 
   return {
-    appVersion: "0.1.0",
+    appVersion: "0.2.0",
     platform: "browser-preview",
     config,
     defaultNextcloudUrl: "https://dock.foerderacer.de",
@@ -82,7 +82,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Browse Nextcloud folders, preview media & CAD files, and edit Markdown.",
         icon: "folder",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["storage", "preview", "mcpServerTools"],
       },
@@ -92,7 +92,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Author Markdown documentation, engineering notes, math, and diagrams synced to Nextcloud.",
         icon: "book-open",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["storage", "preview", "mcpServerTools"],
       },
@@ -102,7 +102,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Track invoices, receipts, and budgets linked to Nextcloud documents with CSV export.",
         icon: "wallet",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["storage", "preview", "mcpServerTools"],
       },
@@ -112,7 +112,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Prepare Prusa MK3S build plates and slice STL/3MF meshes cleanly.",
         icon: "printer",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["slicing", "storage", "mcpServerTools"],
       },
@@ -122,7 +122,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Team conversations via Nextcloud Talk with zero-copy cloud file references.",
         icon: "message",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["chat", "storage", "preview", "mcpServerTools"],
       },
@@ -132,7 +132,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Build and run team workflows combining Nextcloud file actions with external MCP tools.",
         icon: "workflow",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["storage", "workflows", "mcpClient", "mcpServerTools"],
       },
@@ -142,7 +142,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         description:
           "Connect local AI assistants to your workspace and manage external MCP tools.",
         icon: "cpu",
-        version: "0.1.0",
+        version: "0.2.0",
         status: "active",
         capabilities: ["mcpServerTools", "mcpClient"],
       },
@@ -255,7 +255,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult_Serializ
       configured: false,
       available: false,
       skipped: false,
-      currentVersion: "0.1.0",
+      currentVersion: "0.2.0",
       latestVersion: null,
       notes: null,
       releaseUrl: GITHUB_RELEASES_URL,

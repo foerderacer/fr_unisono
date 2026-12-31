@@ -6,6 +6,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -27,6 +28,12 @@ import { UpdateBanner } from "./components/update/UpdateBanner";
 import { UpdateDialog } from "./components/update/UpdateDialog";
 import { openBugReport, openFeatureRequest } from "./lib/githubFeedback";
 import { listPendingMcpApprovals, resolveMcpApproval } from "./lib/mcpClient";
+import {
+  moduleShortcutTarget,
+  orderModules,
+  readHiddenModules,
+  saveHiddenModules,
+} from "./lib/modules";
 import { IS_MAC_PLATFORM } from "./lib/platform";
 import { syncQuickChatAccount } from "./lib/quickChatStore";
 import {
@@ -159,13 +166,40 @@ export function App() {
     },
     [],
   );
-  const [activeNav, setActiveNav] = useState<ActiveNavItem>("files");
+  const [hiddenModules, setHiddenModules] = useState(readHiddenModules);
+  const [visibilityError, setVisibilityError] = useState(false);
+  const visibleModules = useMemo(
+    () => orderModules(overview?.modules ?? []).filter(
+      (mod) => !hiddenModules.includes(mod.id),
+    ),
+    [overview?.modules, hiddenModules],
+  );
+  const [selectedNav, setSelectedNav] = useState<ActiveNavItem>("files");
+  const activeModule = selectedNav === "settings"
+    ? null
+    : visibleModules.find((mod) => mod.id === selectedNav) ?? visibleModules[0];
+  const activeNav = activeModule?.id ?? "settings";
+  const chatVisible = visibleModules.some((mod) => mod.id === "talk");
   const [pendingDocPath, setPendingDocPath] = useState<string | null>(null);
   const [pendingRevealPath, setPendingRevealPath] = useState<string | null>(null);
   const [paneStateByModule, setPaneStateByModule] = useState<
     Record<string, ModulePaneState>
   >(() => readPaneStateMap());
   const [quickChatOpen, setQuickChatOpen] = useState(false);
+
+  function changeModuleVisibility(next: string[]) {
+    // When every module was hidden at launch, Settings was the fallback.
+    // Stay here while the user switches modules back on.
+    setSelectedNav("settings");
+    setHiddenModules(next);
+    if (next.includes("talk")) setQuickChatOpen(false);
+    try {
+      saveHiddenModules(next);
+      setVisibilityError(false);
+    } catch {
+      setVisibilityError(true);
+    }
+  }
 
   const currentPane =
     paneStateByModule[activeNav] ?? defaultPaneFor(activeNav);
@@ -269,7 +303,7 @@ export function App() {
         const isQuickChatKey = IS_MAC_PLATFORM
           ? e.code === "KeyJ" || e.key.toLowerCase() === "j"
           : e.code === "KeyC" || e.key.toLowerCase() === "c";
-        if (isQuickChatKey) {
+        if (chatVisible && isQuickChatKey) {
           e.preventDefault();
           if (activeNav === "talk") return;
           setQuickChatOpen((prev) => !prev);
@@ -278,46 +312,17 @@ export function App() {
       }
 
       if (navModPressed && !inInput) {
-        if (e.code === "Digit1" || e.code === "Numpad1" || e.key === "1") {
+        const target = moduleShortcutTarget(e);
+        if (target && visibleModules.some((mod) => mod.id === target)) {
           e.preventDefault();
-          setActiveNav("files");
-          return;
-        }
-        if (e.code === "Digit2" || e.code === "Numpad2" || e.key === "2") {
-          e.preventDefault();
-          setActiveNav("docs");
-          return;
-        }
-        if (e.code === "Digit3" || e.code === "Numpad3" || e.key === "3") {
-          e.preventDefault();
-          setActiveNav("finance");
-          return;
-        }
-        if (e.code === "Digit4" || e.code === "Numpad4" || e.key === "4") {
-          e.preventDefault();
-          setActiveNav("slicer");
-          return;
-        }
-        if (e.code === "Digit5" || e.code === "Numpad5" || e.key === "5") {
-          e.preventDefault();
-          setActiveNav("talk");
-          setQuickChatOpen(false);
-          return;
-        }
-        if (e.code === "Digit6" || e.code === "Numpad6" || e.key === "6") {
-          e.preventDefault();
-          setActiveNav("automation");
-          return;
-        }
-        if (e.code === "Digit7" || e.code === "Numpad7" || e.key === "7") {
-          e.preventDefault();
-          setActiveNav("mcp");
+          setSelectedNav(target);
+          if (target === "talk") setQuickChatOpen(false);
           return;
         }
         // Match on character key "," so AZERTY physical Comma (";") does not trigger Settings
         if (e.key === ",") {
           e.preventDefault();
-          setActiveNav("settings");
+          setSelectedNav("settings");
           return;
         }
       }
@@ -371,7 +376,7 @@ export function App() {
             if (canToggleInspector) {
               setInspectorOpen(saved ? saved.inspector : false);
             }
-            if (saved?.quickChat && activeNav !== "talk") {
+            if (chatVisible && saved?.quickChat && activeNav !== "talk") {
               setQuickChatOpen(true);
             }
           } else {
@@ -391,6 +396,8 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     quickChatOpen,
+    chatVisible,
+    visibleModules,
     activeNav,
     sidebarOpen,
     inspectorOpen,
@@ -692,12 +699,6 @@ export function App() {
     );
   }
 
-  const activeModule =
-    activeNav === "settings"
-      ? null
-      : (overview.modules.find((m) => m.id === activeNav) ??
-        overview.modules[0]);
-
   const isNextcloudConnected = overview.connectionStatus.state === "connected";
 
   const handleToggleInspector = () => {
@@ -709,7 +710,7 @@ export function App() {
   };
 
   const quickChatDrawerNode =
-    quickChatOpen && activeModule?.id !== "talk" ? (
+    chatVisible && quickChatOpen && activeModule?.id !== "talk" ? (
       <QuickChatDrawer
         key={quickChatAccountKey ?? "signed-out"}
         accountKey={quickChatAccountKey}
@@ -717,7 +718,7 @@ export function App() {
         onClose={() => setQuickChatOpen(false)}
         onOpenFullChat={() => {
           setQuickChatOpen(false);
-          setActiveNav("talk");
+          setSelectedNav("talk");
         }}
       />
     ) : undefined;
@@ -810,7 +811,7 @@ export function App() {
       </a>
       {/* Far-Left 48px Fixed Module Rail */}
       <ModuleRail
-        modules={overview.modules}
+        modules={visibleModules}
         activeId={activeNav}
         connectionStatus={overview.connectionStatus}
         mcpEnabled={overview.mcpServer.enabled}
@@ -818,7 +819,7 @@ export function App() {
         quickChatOpen={quickChatOpen}
         onSelect={(id) => {
           setError(null);
-          setActiveNav(id);
+          setSelectedNav(id);
           if (id === "talk") setQuickChatOpen(false);
         }}
         onToggleQuickChat={() => setQuickChatOpen((prev) => !prev)}
@@ -842,6 +843,13 @@ export function App() {
       {activeNav === "settings" ? (
         <SettingsView
           overview={overview}
+          hiddenModules={hiddenModules}
+          onVisibilityChange={changeModuleVisibility}
+          visibilityError={visibilityError}
+          loginPendingUrl={loginPendingUrl}
+          loginStarting={loginStarting}
+          onStartLogin={handleStartLogin}
+          onCancelLogin={handleCancelLogin}
           onSave={handleSaveSettings}
           onResetUrl={handleResetUrl}
           onSignOut={handleSignOut}
@@ -869,10 +877,10 @@ export function App() {
           onClearError={() => setError(null)}
           onStartLogin={handleStartLogin}
           onCancelLogin={handleCancelLogin}
-          onOpenSettings={() => setActiveNav("settings")}
-          onOpenInDocs={(path) => {
+          onOpenSettings={() => setSelectedNav("settings")}
+          onOpenInDocs={hiddenModules.includes("docs") ? undefined : (path) => {
             setPendingDocPath(path);
-            setActiveNav("docs");
+            setSelectedNav("docs");
           }}
           initialRevealPath={pendingRevealPath}
           onConsumeRevealPath={() => setPendingRevealPath(null)}
@@ -905,10 +913,10 @@ export function App() {
             isNextcloudConnected={isNextcloudConnected}
             pendingOpenPath={pendingDocPath}
             onConsumePendingOpenPath={() => setPendingDocPath(null)}
-            onOpenSettings={() => setActiveNav("settings")}
-            onRevealInFiles={(cloudPath) => {
+            onOpenSettings={() => setSelectedNav("settings")}
+            onRevealInFiles={hiddenModules.includes("files") ? undefined : (cloudPath) => {
               setPendingRevealPath(cloudPath);
-              setActiveNav("files");
+              setSelectedNav("files");
             }}
             onOverviewUpdated={handleOverviewUpdated}
             sidebarOpen={sidebarOpen}
@@ -957,7 +965,7 @@ export function App() {
               setInspectorOpen(open);
             }}
             quickChatOpen={quickChatOpen}
-            onSetQuickChatOpen={setQuickChatOpen}
+            onSetQuickChatOpen={chatVisible ? setQuickChatOpen : undefined}
             quickChatInspector={quickChatDrawerNode}
             banners={globalBanners}
           />

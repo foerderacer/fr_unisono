@@ -313,7 +313,7 @@ interface DocsViewProps {
   pendingOpenPath: string | null;
   onConsumePendingOpenPath: () => void;
   onOpenSettings: () => void;
-  onRevealInFiles: (cloudPath: string) => void;
+  onRevealInFiles?: (cloudPath: string) => void;
   onOverviewUpdated: (overview: WorkspaceOverview_Serialize) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
@@ -1925,9 +1925,8 @@ export function DocsView({
                   Ready to write
                 </h2>
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  Select a Markdown file from your Notebooks sidebar, open any
-                  <span className="mono-num mx-1">.md</span>
-                  file from Files, or start a new document.
+                  Select a Markdown file from your Notebooks sidebar or start a new document.
+                  {onRevealInFiles && " You can also open a Markdown file from Files."}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <button

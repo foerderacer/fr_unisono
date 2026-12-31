@@ -998,7 +998,7 @@ export function TalkView({
         title: "File is too large for Talk chat",
         message: `"${file.name}" (${formatBytes(file.size)}) exceeds the 50 MiB limit.`,
         recoveryHint:
-          "Upload larger files in Files first, then reference them here with zero copies.",
+          "Upload larger files to Nextcloud first, then link them here.",
         technicalDetails: null,
       });
       return;
