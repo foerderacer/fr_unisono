@@ -216,6 +216,37 @@ impl FinanceLedger {
             return Err(err);
         }
         std::fs::rename(&temp, canonical)?;
+        // Point cached originals at the new cache root and copy them over.
+        let legacy_cache = legacy.parent().map(|p| p.join("invoice_attachments"));
+        let canonical_cache = canonical.parent().map(|p| p.join("invoice_attachments"));
+        if let (Some(from), Some(to)) = (legacy_cache, canonical_cache)
+            && from.is_dir()
+        {
+            std::fs::create_dir_all(&to)?;
+            let migrated = Connection::open(canonical).map_err(sqlite_err)?;
+            let paths: Vec<String> = migrated
+                .prepare(
+                    "SELECT attachment_path FROM finance_candidates WHERE attachment_path IS NOT NULL",
+                )
+                .map_err(sqlite_err)?
+                .query_map([], |r| r.get(0))
+                .map_err(sqlite_err)?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for old_path in paths {
+                if let Ok(relative) = Path::new(&old_path).strip_prefix(&from)
+                    && let Some(new_path) = to.join(relative).to_str()
+                {
+                    if Path::new(&old_path).exists() {
+                        let _ = std::fs::copy(&old_path, new_path);
+                    }
+                    let _ = migrated.execute(
+                        "UPDATE finance_candidates SET attachment_path=?1 WHERE attachment_path=?2",
+                        params![new_path, old_path],
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -333,7 +364,7 @@ impl FinanceLedger {
         &self,
         account_scope: &str,
         req: UpsertFinanceEntryRequest,
-        candidate: Option<(&str, bool, Option<String>)>,
+        candidate: Option<(&str, bool)>,
     ) -> Result<FinanceEntry> {
         let vendor = req.vendor.trim().to_owned();
         if vendor.is_empty() || vendor.chars().count() > MAX_VENDOR_LEN {
@@ -391,18 +422,44 @@ impl FinanceLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = conn.transaction().map_err(sqlite_err)?;
-        let invoice_identity = candidate
-            .as_ref()
-            .and_then(|(_, _, identity)| identity.clone());
-        if let Some((candidate, auto, _)) = candidate {
-            // Re-check normalized identity inside the insert transaction so two
-            // workers cannot add the same supplier + invoice number concurrently.
+        let mut invoice_identity = None;
+        if let Some((candidate, auto)) = candidate {
+            // Resolve identity and check duplicates inside the same transaction;
+            // manual acceptance before analysis must not bypass this check.
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT invoice_identity FROM finance_candidates WHERE id=?1 AND scope=?2",
+                    params![candidate, account_scope],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .flatten();
+            let number = description
+                .split("Invoice ")
+                .nth(1)
+                .and_then(|s| s.split(" · ").next());
+            invoice_identity = stored.or_else(|| mail::invoice_identity(Some(&vendor), number));
             if let Some(identity) = &invoice_identity {
                 let existing: i64 = transaction
                     .query_row(
                         "SELECT count(*) FROM finance_entries
                          WHERE account_scope=?1 AND kind='invoice' AND invoice_identity=?2",
                         params![account_scope, identity],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if existing > 0 {
+                    return Err(FrError::InvalidInput(
+                        "This invoice is already in the ledger.".into(),
+                    ));
+                }
+            } else {
+                let existing: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM finance_entries
+                         WHERE account_scope=?1 AND kind='invoice' AND vendor=?2 AND description=?3",
+                        params![account_scope, vendor, description],
                         |r| r.get(0),
                     )
                     .map_err(sqlite_err)?;

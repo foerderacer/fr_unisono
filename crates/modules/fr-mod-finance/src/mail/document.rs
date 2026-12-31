@@ -96,6 +96,11 @@ impl InvoiceFields {
                     "total",
                 ],
             );
+            if let (Some(existing), Some(found)) = (self.currency.as_deref(), currency.as_deref())
+                && !existing.eq_ignore_ascii_case(found)
+            {
+                self.currency_mismatch = true;
+            }
             self.gross_cents = amount;
             if self.currency.is_none() {
                 self.currency = currency;
@@ -954,6 +959,21 @@ mod tests {
             "sales@example.org",
         );
         assert!(f.currency_mismatch);
+
+        // EUR net/VAT in the PDF, USD gross in the email body must not be merged silently.
+        let pdf = "Nettobetrag: 100.00 EUR\nUmsatzsteuer: 19.00 EUR";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            pdf.as_bytes(),
+            "Rechnungsadresse: F?rdeRacer\nGesamtbetrag: 119.00 USD",
+            "sales@example.org",
+        );
+        assert!(f.currency_mismatch);
+        assert!(
+            !super::super::decision::assess(&f, &super::super::decision::History::default())
+                .auto_add
+        );
     }
 
     #[test]

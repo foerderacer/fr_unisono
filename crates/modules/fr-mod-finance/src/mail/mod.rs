@@ -244,6 +244,10 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn invoice_identity(vendor: Option<&str>, number: Option<&str>) -> Option<String> {
+    decision::invoice_key(vendor, number)
+}
+
 fn invalid(message: &str) -> FrError {
     FrError::InvalidInput(message.into())
 }
@@ -374,26 +378,7 @@ impl FinanceLedger {
         if input.id.is_some() || input.kind != FinanceEntryKind::Invoice {
             return Err(invalid("Review the message as a new invoice."));
         }
-        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let stored: Option<String> = db
-            .query_row(
-                "SELECT invoice_identity FROM finance_candidates WHERE scope=?1 AND id=?2",
-                params![scope, candidate],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?
-            .flatten();
-        drop(db);
-        let identity = stored.or_else(|| {
-            let number = input
-                .description
-                .split("Invoice ")
-                .nth(1)
-                .and_then(|s| s.split(" · ").next());
-            decision::invoice_key(Some(&input.vendor), number)
-        });
-        self.save_entry(scope, input, Some((candidate, false, identity)))
+        self.save_entry(scope, input, Some((candidate, false)))
     }
 
     pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {

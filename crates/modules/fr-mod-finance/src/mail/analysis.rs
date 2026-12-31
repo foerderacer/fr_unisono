@@ -21,6 +21,7 @@ const MAX_CACHE_BYTES: usize = 20 * 1024 * 1024;
 struct Pending {
     id: String,
     message_id: String,
+    attachment_id: Option<String>,
     sender: String,
     subject: String,
     received: String,
@@ -46,20 +47,23 @@ impl FinanceLedger {
         let Ok(_guard) = self.analysis_scan.try_lock() else {
             return Ok(0);
         };
-        let Some((login, jev_key)) = self.login_for(scope)? else {
+        let Some(login) = self.login_for(scope)? else {
             return Ok(0);
         };
         let staged = self.staged_candidates(scope, &login.key(scope), limit)?;
         let mut promoted = 0;
         for item in staged {
-            if self.recall_one(scope, &login, &jev_key, item) {
+            if self.auth_paused(scope)? {
+                break;
+            }
+            if self.recall_one(scope, &login, item) {
                 promoted += 1;
             }
         }
         Ok(promoted)
     }
 
-    fn login_for(&self, scope: &str) -> Result<Option<(MailLogin, Option<String>)>> {
+    fn login_for(&self, scope: &str) -> Result<Option<MailLogin>> {
         let Some((server, username)) = self.mail_connection(scope)? else {
             return Ok(None);
         };
@@ -77,7 +81,20 @@ impl FinanceLedger {
             _ => return Ok(None),
         };
         login.password = secret;
-        Ok(Some((login, jev_api_key(scope)?)))
+        Ok(Some(login))
+    }
+
+    fn auth_paused(&self, scope: &str) -> Result<bool> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let paused: Option<bool> = db
+            .query_row(
+                "SELECT next_check < 0 FROM finance_mail WHERE scope=?1",
+                [scope],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(paused.unwrap_or(false))
     }
 
     fn pause_on_auth(&self, scope: &str, problem: &'static str) {
@@ -119,13 +136,7 @@ impl FinanceLedger {
             .map_err(sqlite_err)
     }
 
-    fn recall_one(
-        &self,
-        scope: &str,
-        login: &MailLogin,
-        jev_key: &Option<String>,
-        item: Staged,
-    ) -> bool {
+    fn recall_one(&self, scope: &str, login: &MailLogin, item: Staged) -> bool {
         let attachments: Vec<Attachment> =
             serde_json::from_str(&item.attachments_json).unwrap_or_default();
         let mut promoted = false;
@@ -147,10 +158,11 @@ impl FinanceLedger {
                         &item.sender,
                         &item.body,
                         &document_text,
-                        jev_key,
+                        scope,
                     ) {
                         Ok(true) => {
-                            promoted = self.promote_staged(scope, &item, fields.structured);
+                            promoted =
+                                self.promote_staged(scope, &item, &att.id, fields.structured);
                             break;
                         }
                         Ok(false) => (),
@@ -179,11 +191,11 @@ impl FinanceLedger {
                 &item.sender,
                 &item.body,
                 &document_text,
-                jev_key,
+                scope,
             )
             .unwrap_or(false)
             {
-                promoted = self.promote_staged(scope, &item, false);
+                promoted = self.promote_staged(scope, &item, "", false);
             }
         }
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,7 +213,13 @@ impl FinanceLedger {
         promoted
     }
 
-    fn promote_staged(&self, scope: &str, item: &Staged, structured: bool) -> bool {
+    fn promote_staged(
+        &self,
+        scope: &str,
+        item: &Staged,
+        attachment_id: &str,
+        structured: bool,
+    ) -> bool {
         let reason = if structured {
             "Structured e-invoice found inside attachment"
         } else {
@@ -210,14 +228,15 @@ impl FinanceLedger {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         db.execute(
             "INSERT INTO finance_candidates
-            (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
             ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
             params![
                 Uuid::new_v4().to_string(),
                 scope,
                 item.mailbox,
                 item.message_id,
+                if attachment_id.is_empty() { None } else { Some(attachment_id) },
                 item.sender,
                 item.subject,
                 item.received,
@@ -234,20 +253,21 @@ impl FinanceLedger {
         let Ok(_guard) = self.analysis_scan.try_lock() else {
             return Ok(Vec::new());
         };
-        let Some((login, jev_key)) = self.login_for(scope)? else {
+        let Some(login) = self.login_for(scope)? else {
             return Ok(Vec::new());
         };
         let pending = self.pending_candidates(scope, &login.key(scope), limit)?;
         let cache_dir = attachment_cache_dir()?;
         let mut added = Vec::new();
         for item in pending {
+            if self.auth_paused(scope)? {
+                break;
+            }
             let history = {
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 history(&db, scope, &login.key(scope))
             };
-            if let Some(entry_id) =
-                self.analyze_one(scope, &login, &jev_key, &history, &cache_dir, item)
-            {
+            if let Some(entry_id) = self.analyze_one(scope, &login, &history, &cache_dir, item) {
                 added.push(entry_id);
             }
         }
@@ -269,7 +289,7 @@ impl FinanceLedger {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = db
             .prepare(
-                "SELECT id,message_id,sender,subject,received,coalesce(body,''),
+                "SELECT id,message_id,attachment_id,sender,subject,received,coalesce(body,''),
                         coalesce(attachments_json,'')
                  FROM finance_candidates
                  WHERE scope=?1 AND mailbox=?2 AND decision IS NULL AND analysis_state IS NULL
@@ -282,11 +302,12 @@ impl FinanceLedger {
                 Ok(Pending {
                     id: r.get(0)?,
                     message_id: r.get(1)?,
-                    sender: r.get(2)?,
-                    subject: r.get(3)?,
-                    received: r.get(4)?,
-                    body: r.get(5)?,
-                    attachments_json: r.get(6)?,
+                    attachment_id: r.get(2)?,
+                    sender: r.get(3)?,
+                    subject: r.get(4)?,
+                    received: r.get(5)?,
+                    body: r.get(6)?,
+                    attachments_json: r.get(7)?,
                 })
             })
             .map_err(sqlite_err)?;
@@ -298,7 +319,6 @@ impl FinanceLedger {
         &self,
         scope: &str,
         login: &MailLogin,
-        jev_key: &Option<String>,
         history: &decision::History,
         cache_dir: &Path,
         item: Pending,
@@ -321,7 +341,7 @@ impl FinanceLedger {
                 );
             }
         }
-        let chosen = best_attachment(&attachments);
+        let chosen = choose_attachment(&attachments, item.attachment_id.as_deref());
         let mut checks = Vec::new();
         let bytes = match chosen {
             Some(att) => match exchange::attachment(login, &att.id) {
@@ -329,6 +349,8 @@ impl FinanceLedger {
                 Err(problem) => {
                     if problem == exchange::AUTH {
                         self.pause_on_auth(scope, exchange::AUTH);
+                        // Leave analysis_state NULL so reconnecting retries this candidate.
+                        return None;
                     }
                     let analysis = StoredAnalysis {
                         score: 0,
@@ -365,10 +387,10 @@ impl FinanceLedger {
 
         let mut jev_override = None;
         let mut jev_failed = false;
-        if let Some(key) = jev_key {
+        if let Some(key) = jev_api_key(scope).ok().flatten() {
             let state =
                 jev::state_text(&fields, &item.subject, &item.sender, &body, &document_text);
-            match jev::classify(&state, key) {
+            match jev::classify(&state, &key) {
                 Ok(verdict) => {
                     let confident = verdict.probability >= 0.8;
                     let status = if confident && verdict.kind == DocumentKind::Invoice {
@@ -484,18 +506,7 @@ impl FinanceLedger {
 
         if assessment.auto_add {
             let req = pending_entry_request(&item, &analysis.fields);
-            match self.save_entry(
-                scope,
-                req,
-                Some((
-                    &item.id,
-                    true,
-                    decision::invoice_key(
-                        analysis.fields.vendor.as_deref(),
-                        analysis.fields.invoice_number.as_deref(),
-                    ),
-                )),
-            ) {
+            match self.save_entry(scope, req, Some((&item.id, true))) {
                 Ok(entry) => {
                     let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = db.execute(
@@ -690,7 +701,7 @@ fn should_promote(
     sender: &str,
     body: &str,
     document_text: &str,
-    jev_key: &Option<String>,
+    scope: &str,
 ) -> std::result::Result<bool, ()> {
     let local_invoice = fields.structured
         || (fields.kind == DocumentKind::Invoice
@@ -702,14 +713,23 @@ fn should_promote(
         || fields.gross_cents.is_some()
         || fields.iban.is_some()
         || fields.recipient.is_some();
-    let Some(key) = jev_key.as_deref().filter(|_| financial_clue) else {
+    let Some(key) = jev_api_key(scope).ok().flatten().filter(|_| financial_clue) else {
         // Without Jev, concrete financial clues go to the review queue rather
         // than being silently discarded.
         return Ok(financial_clue && (fields.gross_cents.is_some() || fields.iban.is_some()));
     };
     let state = jev::state_text(fields, subject, sender, body, document_text);
-    let verdict = jev::classify(&state, key).map_err(|_| ())?;
+    let verdict = jev::classify(&state, &key).map_err(|_| ())?;
     Ok(verdict.kind == DocumentKind::Invoice && verdict.probability >= 0.8)
+}
+
+fn choose_attachment<'a>(
+    attachments: &'a [Attachment],
+    preferred_id: Option<&str>,
+) -> Option<&'a Attachment> {
+    preferred_id
+        .and_then(|id| attachments.iter().find(|a| a.id == id))
+        .or_else(|| best_attachment(attachments))
 }
 
 fn best_attachment(attachments: &[Attachment]) -> Option<&Attachment> {
@@ -901,6 +921,30 @@ mod tests {
     }
 
     #[test]
+    fn analysis_uses_attachment_identified_by_recall() {
+        let files = vec![
+            Attachment {
+                id: "cover".into(),
+                name: "a.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                id: "invoice".into(),
+                name: "b.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+        ];
+        assert_eq!(
+            choose_attachment(&files, Some("invoice")).unwrap().id,
+            "invoice"
+        );
+        assert_eq!(
+            choose_attachment(&files, Some("missing")).unwrap().id,
+            "invoice"
+        );
+    }
+
+    #[test]
     fn recall_inspects_every_supported_attachment_and_body_clues() {
         let files = vec![
             Attachment {
@@ -937,7 +981,7 @@ mod tests {
                 "sales@example.org",
                 "",
                 "",
-                &None
+                "test-scope"
             )
             .unwrap()
         );
@@ -1009,6 +1053,7 @@ mod tests {
         let item = Pending {
             id: "c1".into(),
             message_id: String::new(),
+            attachment_id: None,
             sender: "billing@example.org".into(),
             subject: "Ihre Rechnung".into(),
             received: "2026-12-01T10:00:00Z".into(),

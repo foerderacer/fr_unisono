@@ -9,6 +9,7 @@ use specta_typescript::Typescript;
 #[cfg(not(debug_assertions))]
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 use tauri_specta::{Builder, collect_commands};
 use tracing_subscriber::EnvFilter;
 
@@ -158,6 +159,20 @@ pub fn run() {
     if let Err(err) = fr_mod_finance::FinanceLedger::migrate_legacy_data() {
         // Do not open/create an empty canonical DB on failure; next launch retries.
         tracing::error!("Could not migrate previous Finance data: {err}");
+        tauri::Builder::default()
+            .plugin(tauri_plugin_dialog::init())
+            .setup(move |app| {
+                let message = format!(
+                    "Your previous Finance data could not be migrated ({err}). Existing data was left untouched. Please restart the app to try again, or contact support if this keeps happening."
+                );
+                let handle = app.handle().clone();
+                app.dialog().message(message).show(move |_| {
+                    handle.exit(0);
+                });
+                Ok(())
+            })
+            .run(tauri::generate_context!())
+            .expect("error while showing migration recovery dialog");
         return;
     }
     let builder = specta_builder();
@@ -169,6 +184,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(nav_guard)
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
