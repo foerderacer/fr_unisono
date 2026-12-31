@@ -42,7 +42,7 @@ let root: Root;
 beforeEach(() => {
   tauriMockState.isTauri = false;
   resetWorkspaceConfigQueueForTests();
-  document.title = "FR Universal App";
+  document.title = "FR Unisono";
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -54,7 +54,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   document.getElementById("fr-docs-print-root")?.remove();
   document.body.classList.remove("fr-printing-doc");
-  document.title = "FR Universal App";
+  document.title = "FR Unisono";
   await act(async () => {
     root.unmount();
   });
@@ -714,7 +714,7 @@ describe("Phase 4 Docs export & print helpers", () => {
         currentVersion: "0.1.0",
         latestVersion: "0.1.0",
         notes: null,
-        releaseUrl: "https://github.com/foerderacer/fr_universal_app/releases",
+        releaseUrl: "https://github.com/foerderacer/fr_unisono/releases",
         lastCheckedAt: "2026-12-13T00:00:00Z",
         message: "Up to date",
       });

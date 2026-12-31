@@ -132,7 +132,7 @@ export type AppConfig = AppConfig_Serialize | AppConfig_Deserialize;
 
 /**  Persisted application configuration (never contains secrets or passwords). */
 export type AppConfig_Deserialize = {
-	/**  Base URL of the user's Nextcloud instance (e.g. `https://cloud.example.com`). */
+	/**  Base URL of the user's Nextcloud instance (e.g. `https://dock.foerderacer.de`). */
 	nextcloudUrl: string,
 	/**  Active Nextcloud username (app password is stored exclusively in the OS keychain). */
 	nextcloudLoginName?: string | null,
@@ -166,7 +166,7 @@ export type AppConfig_Deserialize = {
 
 /**  Persisted application configuration (never contains secrets or passwords). */
 export type AppConfig_Serialize = {
-	/**  Base URL of the user's Nextcloud instance (e.g. `https://cloud.example.com`). */
+	/**  Base URL of the user's Nextcloud instance (e.g. `https://dock.foerderacer.de`). */
 	nextcloudUrl: string,
 	/**  Active Nextcloud username (app password is stored exclusively in the OS keychain). */
 	nextcloudLoginName: string | null,

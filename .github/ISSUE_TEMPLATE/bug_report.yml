@@ -1,5 +1,5 @@
 name: Report a Bug
-description: Report something that broke or behaved unexpectedly in FR Universal App.
+description: Report something that broke or behaved unexpectedly in FR Unisono.
 labels:
   - bug
 body:
@@ -59,7 +59,7 @@ body:
     id: app_version
     attributes:
       label: App Version
-      description: Pre-filled automatically when opened from FR Universal App.
+      description: Pre-filled automatically when opened from FR Unisono.
       placeholder: v0.1.0
     validations:
       required: false
@@ -68,7 +68,7 @@ body:
     id: platform
     attributes:
       label: Operating System / Platform
-      description: Pre-filled automatically when opened from FR Universal App.
+      description: Pre-filled automatically when opened from FR Unisono.
       placeholder: windows / macos
     validations:
       required: false

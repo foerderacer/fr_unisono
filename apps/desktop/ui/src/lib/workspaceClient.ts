@@ -12,13 +12,13 @@ import {
   type WorkspaceOverview_Serialize,
 } from "../bindings/tauri";
 
-const BROWSER_STORAGE_KEY = "fr_universal_app_preview_config";
+const BROWSER_STORAGE_KEY = "fr_unisono_preview_config";
 export const GITHUB_REPO_URL = "https://github.com/foerderacer/fr_unisono";
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 
 function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
   const fallbackConfig = {
-    nextcloudUrl: "https://cloud.foerderacer.example",
+    nextcloudUrl: "https://dock.foerderacer.de",
     nextcloudLoginName: "demo-user" as string | null,
     pinnedFolders: ["/Engineering", "/Finance", "/3D Prints"] as string[],
     cacheLimitMb: 2048,
@@ -49,7 +49,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
     appVersion: "0.1.0",
     platform: "browser-preview",
     config,
-    defaultNextcloudUrl: "https://cloud.foerderacer.example",
+    defaultNextcloudUrl: "https://dock.foerderacer.de",
     connectionStatus: config.nextcloudUrl
       ? {
           state: "connected",
@@ -214,7 +214,7 @@ export async function startNextcloudLogin(): Promise<LoginStartResponse> {
       code: "browser_preview",
       title: "Desktop app required",
       message: "Sign in with Nextcloud works inside the desktop application.",
-      recoveryHint: "Launch FR Universal App via Tauri to sign in.",
+      recoveryHint: "Launch FR Unisono via Tauri to sign in.",
       technicalDetails: null,
     } satisfies UserFacingError;
   }

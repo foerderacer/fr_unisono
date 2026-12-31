@@ -123,7 +123,7 @@ export function UpdateDialog({
 
   return (
     <Modal
-      ariaLabel="Update FR Universal App"
+      ariaLabel="Update FR Unisono"
       onClose={onClose}
       closeOnScrim={!installing}
       closeOnEscape={!installing}
@@ -132,7 +132,7 @@ export function UpdateDialog({
         <div className="flex h-11 items-center justify-between border-b border-[var(--border-hairline)] px-4">
           <div className="flex items-center gap-2">
             <h2 className="text-xs font-medium text-[var(--text-primary)]">
-              Update FR Universal App
+              Update FR Unisono
             </h2>
             <span className="mono-num text-[11px] text-[var(--text-muted)]">
               v{update.currentVersion} → v{latest}
@@ -157,7 +157,7 @@ export function UpdateDialog({
                 strokeWidth={1.5}
               />
               <p>
-                <strong>Update ready.</strong> Close and reopen FR Universal App
+                <strong>Update ready.</strong> Close and reopen FR Unisono
                 if it does not relaunch automatically.
               </p>
             </div>

@@ -17,7 +17,7 @@ function requireDesktop(action: string): never {
   throw {
     code: "browser_preview",
     title: "Desktop app required",
-    message: `${action} is available inside the FR Universal App desktop window.`,
+    message: `${action} is available inside the FR Unisono desktop window.`,
     recoveryHint: "Launch via `npm run tauri -- dev`.",
     technicalDetails: null,
   };

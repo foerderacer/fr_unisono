@@ -1,5 +1,5 @@
 name: Request a Feature
-description: Suggest a new capability or improvement for FR Universal App.
+description: Suggest a new capability or improvement for FR Unisono.
 labels:
   - enhancement
 body:
@@ -48,7 +48,7 @@ body:
     id: app_version
     attributes:
       label: App Version
-      description: Pre-filled automatically when opened from FR Universal App.
+      description: Pre-filled automatically when opened from FR Unisono.
       placeholder: v0.1.0
     validations:
       required: false

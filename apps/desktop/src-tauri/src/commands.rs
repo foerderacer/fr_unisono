@@ -1849,8 +1849,8 @@ pub fn set_finance_folder(
 // ---------------------------------------------------------------------------
 
 const DEFAULT_UPDATER_ENDPOINT: &str =
-    "https://github.com/foerderacer/fr_universal_app/releases/latest/download/latest.json";
-const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/foerderacer/fr_universal_app/releases";
+    "https://github.com/foerderacer/fr_unisono/releases/latest/download/latest.json";
+const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/foerderacer/fr_unisono/releases";
 const UPDATER_CHECK_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -2055,7 +2055,7 @@ pub(crate) async fn perform_update_check(
                 message: if skipped {
                     format!("Version {} is available (currently skipped).", update.version)
                 } else {
-                    format!("A new version ({}) of FR Universal App is ready.", update.version)
+                    format!("A new version ({}) of FR Unisono is ready.", update.version)
                 },
             })
         }
@@ -2070,7 +2070,7 @@ pub(crate) async fn perform_update_check(
                 notes: None,
                 release_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
                 last_checked_at: Some(checked_at),
-                message: "You're running the latest version of FR Universal App.".into(),
+                message: "You're running the latest version of FR Unisono.".into(),
             })
         }
         Err(err) => Err(UserFacingError {
@@ -2353,7 +2353,7 @@ fn talk_error_to_user_facing(err: FrError) -> UserFacingError {
             let clean = msg
                 .split_once("talk_upgrade_required:")
                 .map(|(_, rest)| rest.trim())
-                .unwrap_or("Your Nextcloud server requires a newer version of FR Universal App.");
+                .unwrap_or("Your Nextcloud server requires a newer version of FR Unisono.");
             UserFacingError {
                 code: "talk_upgrade_required".into(),
                 title: "App update required for Talk".into(),
@@ -3201,7 +3201,7 @@ pub async fn start_slice_job(
             code: "slicer_not_installed".into(),
             title: "PrusaSlicer is required to slice models".into(),
             message:
-                "FR Universal App uses the official PrusaSlicer CLI to generate safe Prusa MK3S G-code, but it wasn't found on this computer."
+                "FR Unisono uses the official PrusaSlicer CLI to generate safe Prusa MK3S G-code, but it wasn't found on this computer."
                     .into(),
             recovery_hint: Some(
                 "Install PrusaSlicer from prusa3d.com or point to an existing prusa-slicer executable in the engine setup bar above."
@@ -3833,11 +3833,11 @@ mod tests {
             "platforms": {
                 "windows-x86_64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6...",
-                    "url": "https://github.com/foerderacer/fr_universal_app/releases/download/v0.2.0/FR.Universal.App_0.2.0_x64-setup.exe"
+                    "url": "https://github.com/foerderacer/fr_unisono/releases/download/v0.2.0/FR.Unisono_0.2.0_x64-setup.exe"
                 },
                 "darwin-aarch64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6...",
-                    "url": "https://github.com/foerderacer/fr_universal_app/releases/download/v0.2.0/FR.Universal.App_universal.app.tar.gz"
+                    "url": "https://github.com/foerderacer/fr_unisono/releases/download/v0.2.0/FR.Unisono_universal.app.tar.gz"
                 }
             }
         }"#;

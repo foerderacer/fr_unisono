@@ -670,15 +670,23 @@ export function App() {
   if (!overview) {
     return (
       <div className="flex h-full items-center justify-center bg-[var(--bg-app)] p-6">
-        <h1 className="sr-only">FR Universal App</h1>
+        <h1 className="sr-only">FR Unisono</h1>
         {error ? (
           <div className="w-full max-w-md">
             <ErrorBanner error={error} />
           </div>
         ) : (
-          <p className="text-xs text-[var(--text-muted)]">
-            Loading workspace…
-          </p>
+          <div className="flex flex-col items-center gap-2.5">
+            <img
+              src="/unisono-logo.svg"
+              alt=""
+              className="h-9 w-9 select-none"
+              draggable={false}
+            />
+            <p className="text-xs text-[var(--text-muted)]">
+              Loading workspace…
+            </p>
+          </div>
         )}
       </div>
     );

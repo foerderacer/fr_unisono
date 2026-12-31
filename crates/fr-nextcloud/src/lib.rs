@@ -142,7 +142,7 @@ pub(crate) fn ensure_same_origin(expected_base: &Url, candidate_url: &str) -> Re
 /// cutting off large streaming uploads/downloads).
 pub fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(format!("FR Universal App/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("FR Unisono/{}", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()

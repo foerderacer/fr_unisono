@@ -627,7 +627,7 @@ export function SettingsView({
                   value={nextcloudUrl}
                   onChange={(e) => setNextcloudUrl(e.target.value)}
                   disabled={saving}
-                  placeholder="https://cloud.example.com"
+                  placeholder="https://dock.foerderacer.de"
                   className="mono-num h-8 block w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
                 />
                 {overview.defaultNextcloudUrl && (
@@ -923,38 +923,46 @@ export function SettingsView({
             className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4"
           >
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div>
-                <h2 className="text-xs font-medium text-[var(--text-primary)]">
-                  About &amp; Updates
-                </h2>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  Version{" "}
-                  <span className="mono-num text-[var(--text-primary)]">
-                    v{overview.appVersion}
-                  </span>{" "}
-                  ({overview.platform}). Signed updates verify before
-                  installing.
-                </p>
-                {overview.config.lastUpdateCheckAt && (
-                  <p className="mono-num mt-1 text-[11px] text-[var(--text-muted)]">
-                    Last checked:{" "}
-                    {formatIsoDateTime(overview.config.lastUpdateCheckAt)}
+              <div className="flex items-start gap-3">
+                <img
+                  src="/unisono-logo.svg"
+                  alt=""
+                  className="mt-0.5 h-8 w-8 shrink-0 select-none"
+                  draggable={false}
+                />
+                <div>
+                  <h2 className="text-xs font-medium text-[var(--text-primary)]">
+                    About &amp; Updates
+                  </h2>
+                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    FR Unisono{" "}
+                    <span className="mono-num text-[var(--text-primary)]">
+                      v{overview.appVersion}
+                    </span>{" "}
+                    ({overview.platform}). Signed updates verify before
+                    installing.
                   </p>
-                )}
-                {overview.config.skippedUpdateVersion && (
-                  <div className="mt-1 flex items-center gap-2 text-[11px] text-[var(--status-warning-text)]">
-                    <span className="mono-num">
-                      Skipped v{overview.config.skippedUpdateVersion}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleResetSkippedVersion()}
-                      className="underline"
-                    >
-                      Reset
-                    </button>
-                  </div>
-                )}
+                  {overview.config.lastUpdateCheckAt && (
+                    <p className="mono-num mt-1 text-[11px] text-[var(--text-muted)]">
+                      Last checked:{" "}
+                      {formatIsoDateTime(overview.config.lastUpdateCheckAt)}
+                    </p>
+                  )}
+                  {overview.config.skippedUpdateVersion && (
+                    <div className="mt-1 flex items-center gap-2 text-[11px] text-[var(--status-warning-text)]">
+                      <span className="mono-num">
+                        Skipped v{overview.config.skippedUpdateVersion}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleResetSkippedVersion()}
+                        className="underline"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
