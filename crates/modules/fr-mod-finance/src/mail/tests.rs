@@ -103,7 +103,7 @@ fn checkpoint_and_review_survive_restart_and_replay() {
     let path = dir.path().join("finance.sqlite");
     let ledger = FinanceLedger::open(&path).unwrap();
     assert!(ledger.connection("a", true).unwrap().is_none());
-    ledger.save_page("a", &login(), page()).unwrap();
+    ledger.save_page("a", &login(), page(), false).unwrap();
     let review = ledger.mail_review("a").unwrap();
     assert_eq!(review.candidates.len(), 3);
     assert!(ledger.list_entries("a").unwrap().is_empty());
@@ -129,6 +129,7 @@ fn checkpoint_and_review_survive_restart_and_replay() {
                 more: false,
                 ..page()
             },
+            false,
         )
         .unwrap();
     assert!(ledger.connection("a", true).unwrap().is_none());
@@ -138,7 +139,7 @@ fn checkpoint_and_review_survive_restart_and_replay() {
 #[test]
 fn accepting_requires_a_valid_new_invoice_and_is_atomic() {
     let ledger = FinanceLedger::open(":memory:").unwrap();
-    ledger.save_page("a", &login(), page()).unwrap();
+    ledger.save_page("a", &login(), page(), false).unwrap();
     let id = &ledger.mail_review("a").unwrap().candidates[0].id;
     ledger
         .conn
@@ -203,7 +204,7 @@ fn manual_acceptance_uses_stored_invoice_identity_not_subject_text() {
             ..Default::default()
         })
         .collect();
-    ledger.save_page("a", &login(), batch).unwrap();
+    ledger.save_page("a", &login(), batch, false).unwrap();
     let review = ledger.mail_review("a").unwrap();
     assert_eq!(review.candidates.len(), 2);
     // Before analysis, saving via the review path is blocked.
@@ -268,7 +269,7 @@ fn labeling_is_reversible_scoped_and_independent_of_ledger_approval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("finance.sqlite");
     let ledger = FinanceLedger::open(&path).unwrap();
-    ledger.save_page("a", &login(), page()).unwrap();
+    ledger.save_page("a", &login(), page(), false).unwrap();
     let review = ledger.mail_review("a").unwrap();
     let first = &review.candidates[0];
     assert!(first.reason.starts_with(review::ATTACHMENT_PREFIX));
@@ -288,7 +289,7 @@ fn labeling_is_reversible_scoped_and_independent_of_ledger_approval() {
     assert!(ledger.list_entries("a").unwrap().is_empty());
     drop(ledger);
     let ledger = FinanceLedger::open(path).unwrap();
-    ledger.save_page("a", &login(), page()).unwrap();
+    ledger.save_page("a", &login(), page(), false).unwrap();
     let current = || {
         ledger
             .mail_review("a")
@@ -325,7 +326,7 @@ fn sender_examples_require_consensus_and_never_hide_messages() {
             .collect(),
         ..page()
     };
-    ledger.save_page("a", &login(), batch()).unwrap();
+    ledger.save_page("a", &login(), batch(), false).unwrap();
     let queue = || ledger.mail_review("a").unwrap().candidates;
     let items = queue();
     let mark = |i: usize, label| {
@@ -354,7 +355,7 @@ fn sender_examples_require_consensus_and_never_hide_messages() {
         username: "second".into(),
         ..login()
     };
-    ledger.save_page("a", &other_login, batch()).unwrap();
+    ledger.save_page("a", &other_login, batch(), false).unwrap();
     assert_eq!(boosted(), 2);
     mark(2, InvoiceLabel::Other);
     assert_eq!(boosted(), 0);
@@ -387,7 +388,7 @@ fn manual_acceptance_rejects_the_same_attachment_under_a_different_subject() {
             ..Default::default()
         })
         .collect();
-    ledger.save_page("a", &login(), batch).unwrap();
+    ledger.save_page("a", &login(), batch, false).unwrap();
     let review = ledger.mail_review("a").unwrap();
     for candidate in &review.candidates {
         ledger.store_analysis(
@@ -426,9 +427,11 @@ fn manual_acceptance_rejects_the_same_attachment_under_a_different_subject() {
     ledger
         .accept_invoice("a", &review.candidates[0].id, input.clone())
         .unwrap();
+    let mut second = input;
+    second.description = "Fwd: Unterlagen".into();
     assert!(
         ledger
-            .accept_invoice("a", &review.candidates[1].id, input)
+            .accept_invoice("a", &review.candidates[1].id, second)
             .is_err()
     );
     assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
@@ -449,7 +452,7 @@ fn save_page_preserves_an_active_auth_pause() {
     }
     let mut batch = page();
     batch.more = false;
-    ledger.save_page("a", &login(), batch).unwrap();
+    ledger.save_page("a", &login(), batch, false).unwrap();
     let (next_check, problem): (i64, Option<String>) = ledger
         .conn
         .lock()
@@ -462,4 +465,50 @@ fn save_page_preserves_an_active_auth_pause() {
         .unwrap();
     assert_eq!(next_check, -1);
     assert!(problem.is_some_and(|p| p.contains("paused")));
+}
+
+#[test]
+fn transient_scan_error_preserves_pause_and_explicit_check_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    {
+        let db = ledger.conn.lock().unwrap();
+        db.execute(
+            "INSERT INTO finance_mail (scope,server,username,cursor,more,next_check,problem)
+             VALUES ('a','https://mail.example.org','team','old',0,-1,'paused')",
+            [],
+        )
+        .unwrap();
+    }
+    // Transient error: keep the existing pause.
+    ledger
+        .record_scan_error_for_test("a", "Exchange took too long to respond. Try again later.")
+        .unwrap();
+    let (next, problem): (i64, Option<String>) = ledger
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT next_check,problem FROM finance_mail WHERE scope='a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(next, -1);
+    assert_eq!(problem.as_deref(), Some("paused"));
+
+    // Successful explicit check starts paused, then clears it.
+    ledger.save_page("a", &login(), page(), true).unwrap();
+    let (next, problem): (i64, Option<String>) = ledger
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT next_check,problem FROM finance_mail WHERE scope='a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(next > 0);
+    assert!(problem.is_none());
 }

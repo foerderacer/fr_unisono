@@ -94,7 +94,7 @@ impl FinanceLedger {
             )
             .optional()
             .map_err(sqlite_err)?;
-        Ok(paused.unwrap_or(false))
+        Ok(paused.unwrap_or(true))
     }
 
     fn pause_on_auth(&self, scope: &str, problem: &'static str) {
@@ -164,8 +164,10 @@ impl FinanceLedger {
                         scope,
                     ) {
                         Ok(true) => {
-                            promoted =
-                                self.promote_staged(scope, &item, &att.id, fields.structured);
+                            if self.promote_staged(scope, &item, &att.id, fields.structured) {
+                                promoted = true;
+                                retry_later = false;
+                            }
                             break;
                         }
                         Ok(false) => (),
@@ -202,6 +204,7 @@ impl FinanceLedger {
             .unwrap_or(false)
             {
                 promoted = self.promote_staged(scope, &item, "", false);
+                retry_later = false;
             }
         }
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -727,6 +730,9 @@ fn should_promote(
         || fields.gross_cents.is_some()
         || fields.iban.is_some()
         || fields.recipient.is_some();
+    if !financial_clue {
+        return Ok(false);
+    }
     let state = jev::state_text(fields, subject, sender, body, document_text);
     let Some(result) = super::classify_with_consent(scope, |key| jev::classify(&state, key)) else {
         return Ok(financial_clue && (fields.gross_cents.is_some() || fields.iban.is_some()));
@@ -1141,6 +1147,16 @@ mod tests {
         let invoice = b"Rechnungsadresse: F\xF6rdeRacer
 Rechnungsnummer: RE-77
 Gesamtbetrag: 119.00 EUR";
+        ledger
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO finance_mail_staging (id,scope,mailbox,message_id,sender,subject,received,attachments_json)
+                 VALUES ('s1','a','box','m1','vendor@example.org','Unterlagen','2026-01-01',?1)",
+                [serde_json::to_string(&attachments).unwrap()],
+            )
+            .unwrap();
         let promoted = ledger.recall_one("a", item,
             |id| {
                 if id == "att-6" {
@@ -1152,6 +1168,17 @@ Gesamtbetrag: 119.00 EUR";
         );
         assert!(promoted);
         assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
+        let done: i64 = ledger
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT done FROM finance_mail_staging WHERE id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(done, 1);
     }
 
     #[test]

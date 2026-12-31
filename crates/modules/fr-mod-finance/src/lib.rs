@@ -233,12 +233,14 @@ impl FinanceLedger {
                 .map_err(sqlite_err)?;
             std::fs::create_dir_all(&to)?;
             for old_path in paths {
-                // Cache writer stores canonicalized Windows paths with the \\?\ prefix.
-                let cleaned = old_path.trim_start_matches(r"\\?\");
+                // Prefer comparing the stored path against the canonical root
+                // (which keeps Windows \\?\ / UNC verbatim prefixes).
                 let from_canonical = std::fs::canonicalize(&from).unwrap_or_else(|_| from.clone());
-                let relative = Path::new(cleaned)
-                    .strip_prefix(&from)
-                    .or_else(|_| Path::new(cleaned).strip_prefix(&from_canonical))
+                let cleaned = old_path.trim_start_matches(r"\\?\");
+                let relative = Path::new(&old_path)
+                    .strip_prefix(&from_canonical)
+                    .or_else(|_| Path::new(&old_path).strip_prefix(&from))
+                    .or_else(|_| Path::new(cleaned).strip_prefix(&from))
                     .map_err(|_| {
                         FrError::Other(format!("unexpected legacy attachment path: {old_path}"))
                     })?;
@@ -462,7 +464,7 @@ impl FinanceLedger {
                 let existing: i64 = transaction
                     .query_row(
                         "SELECT count(*) FROM finance_candidates c
-                         JOIN finance_entries e ON e.id=c.decision AND e.account_scope=?1
+                         JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=?1
                          WHERE c.scope=?1 AND c.fingerprint=?2 AND c.id!=?3",
                         params![account_scope, fp, candidate],
                         |r| r.get(0),
@@ -556,6 +558,14 @@ impl FinanceLedger {
                 "finance entry '{id}' does not belong to the active account"
             )));
         };
+        if let Some((candidate, _)) = candidate.as_ref() {
+            transaction
+                .execute(
+                    "UPDATE finance_candidates SET entry_id=?1 WHERE id=?2 AND scope=?3",
+                    params![id, candidate, account_scope],
+                )
+                .map_err(sqlite_err)?;
+        }
         transaction.commit().map_err(sqlite_err)?;
         let created_at = DateTime::parse_from_rfc3339(&created_str)
             .map(|dt| dt.with_timezone(&Utc))

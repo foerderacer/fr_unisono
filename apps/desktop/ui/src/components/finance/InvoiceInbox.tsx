@@ -207,23 +207,28 @@ export function InvoiceInbox({ editing, onReview }: {
                       Connected to TypeSafe. Jev classifies documents; local checks still guard duplicates, math and bank details. The API key is stored in your computer’s secure password store.
                     </p>
                   ) : (
-                    <form className="mt-2 flex flex-wrap gap-2" onSubmit={(event) => {
-                      event.preventDefault();
-                      const input = event.currentTarget.elements.namedItem("jevKey") as HTMLInputElement;
-                      void update({ setJevKey: input.value });
-                      input.value = "";
-                    }}>
-                      <input
-                        type="password"
-                        name="jevKey"
-                        autoComplete="off"
-                        placeholder="TypeSafe API key"
-                        required
-                        aria-label="TypeSafe API key"
-                        className={field + " min-w-48 flex-1"}
-                      />
-                      <button disabled={busy} className={primary}>Enable Jev</button>
-                    </form>
+                    <>
+                      <p className="mt-1 text-[var(--text-secondary)]">
+                        Optional. Enabling sends subject, sender, email text and extracted document text (bank numbers redacted) to TypeSafe for this Nextcloud account only. Local checks still guard duplicates, math and bank details. The API key is stored in your computer?s secure password store.
+                      </p>
+                      <form className="mt-2 flex flex-wrap gap-2" onSubmit={(event) => {
+                        event.preventDefault();
+                        const input = event.currentTarget.elements.namedItem("jevKey") as HTMLInputElement;
+                        void update({ setJevKey: input.value });
+                        input.value = "";
+                      }}>
+                        <input
+                          type="password"
+                          name="jevKey"
+                          autoComplete="off"
+                          placeholder="TypeSafe API key"
+                          required
+                          aria-label="TypeSafe API key"
+                          className={field + " min-w-48 flex-1"}
+                        />
+                        <button disabled={busy} className={primary}>Enable Jev</button>
+                      </form>
+                    </>
                   )}
                 </div>
               )}

@@ -204,6 +204,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("attachments_json", "TEXT"),
         ("auto_added", "INTEGER NOT NULL DEFAULT 0"),
         ("invoice_identity", "TEXT"),
+        ("entry_id", "TEXT"),
     ] {
         if !columns.iter().any(|c| c == column) {
             conn.execute(
@@ -466,7 +467,7 @@ impl FinanceLedger {
                 credential
                     .set_password(&login.password)
                     .map_err(|_| invalid(KEY_ERROR))?;
-                if let Err(err) = self.save_page(scope, &login, page) {
+                if let Err(err) = self.save_page(scope, &login, page, true) {
                     let _ = credential.delete_credential();
                     return Err(err);
                 }
@@ -474,6 +475,7 @@ impl FinanceLedger {
             }
             MailAction::Disconnect => {
                 let _jev_guard = JEV_REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _analysis_guard = self.analysis_scan.try_lock().map_err(|_| invalid(BUSY))?;
                 let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
                 if let Some((login, _)) = self.connection(scope, false)? {
                     let _ = keyring::Entry::new(LEGACY_FINANCE_SERVICE, &login.key(scope))
@@ -535,7 +537,7 @@ impl FinanceLedger {
             exchange::read(&login, &cursor)
         })();
         match result {
-            Ok(page) => self.save_page(scope, &login, page),
+            Ok(page) => self.save_page(scope, &login, page, false),
             Err(problem) => {
                 // Don't keep retrying invalid credentials and lock out the team.
                 let next = if matches!(problem, exchange::AUTH | KEY_ERROR) {
@@ -543,20 +545,43 @@ impl FinanceLedger {
                 } else {
                     Utc::now().timestamp() + 300
                 };
-                self.conn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .execute(
-                        "UPDATE finance_mail SET next_check=?2,problem=?3 WHERE scope=?1",
-                        params![scope, next, problem],
-                    )
-                    .map_err(sqlite_err)?;
+                self.record_scan_error(scope, next, problem)?;
                 Ok(())
             }
         }
     }
 
-    fn save_page(&self, scope: &str, login: &MailLogin, page: exchange::Page) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn record_scan_error_for_test(
+        &self,
+        scope: &str,
+        problem: &'static str,
+    ) -> Result<()> {
+        self.record_scan_error(scope, Utc::now().timestamp() + 300, problem)
+    }
+
+    fn record_scan_error(&self, scope: &str, next: i64, problem: &'static str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .execute(
+                "UPDATE finance_mail SET
+                 next_check=CASE WHEN ?2 >= 0 AND next_check < 0 THEN -1 ELSE ?2 END,
+                 problem=CASE WHEN ?2 >= 0 AND next_check < 0 THEN problem ELSE ?3 END
+                 WHERE scope=?1",
+                params![scope, next, problem],
+            )
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    fn save_page(
+        &self,
+        scope: &str,
+        login: &MailLogin,
+        page: exchange::Page,
+        allow_clear_pause: bool,
+    ) -> Result<()> {
         let mut db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.transaction().map_err(sqlite_err)?;
         let mailbox = login.key(scope);
@@ -611,8 +636,9 @@ impl FinanceLedger {
               server=excluded.server, username=excluded.username,
               cursor=excluded.cursor, more=excluded.more,
               last_check=excluded.last_check,
-              next_check=CASE WHEN finance_mail.next_check < 0 THEN -1 ELSE excluded.next_check END,
-              problem=CASE WHEN finance_mail.next_check < 0 THEN finance_mail.problem ELSE NULL END",
+              next_check=CASE WHEN ?8=1 OR finance_mail.next_check >= 0
+                              THEN excluded.next_check ELSE -1 END,
+              problem=CASE WHEN ?8=1 THEN NULL ELSE finance_mail.problem END",
             params![
                 scope,
                 login.server,
@@ -620,7 +646,8 @@ impl FinanceLedger {
                 page.cursor,
                 page.more,
                 now.to_rfc3339(),
-                now.timestamp() + if page.more { 0 } else { 300 }
+                now.timestamp() + if page.more { 0 } else { 300 },
+                allow_clear_pause
             ],
         )
         .map_err(sqlite_err)?;
