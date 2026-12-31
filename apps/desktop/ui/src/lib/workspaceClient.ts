@@ -18,7 +18,7 @@ export const GITHUB_RELEASES_URL =
 
 function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
   const fallbackConfig = {
-    nextcloudUrl: "https://cloud.foerderacer.example",
+    nextcloudUrl: "https://dock.foerderacer.de",
     nextcloudLoginName: "demo-user" as string | null,
     pinnedFolders: ["/Engineering", "/Finance", "/3D Prints"] as string[],
     cacheLimitMb: 2048,
@@ -49,7 +49,7 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
     appVersion: "0.1.0",
     platform: "browser-preview",
     config,
-    defaultNextcloudUrl: "https://cloud.foerderacer.example",
+    defaultNextcloudUrl: "https://dock.foerderacer.de",
     connectionStatus: config.nextcloudUrl
       ? {
           state: "connected",

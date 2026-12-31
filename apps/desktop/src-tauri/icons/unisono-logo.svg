@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-labelledby="unisono-title">
+  <title id="unisono-title">Unisono • Förderacer</title>
+  <defs>
+    <linearGradient id="unisono-depth" gradientUnits="userSpaceOnUse" x1="75" y1="0" x2="395" y2="512">
+      <stop offset="0" stop-color="#153952"/>
+      <stop offset="0.43" stop-color="#0B2039"/>
+      <stop offset="1" stop-color="#040C20"/>
+    </linearGradient>
+    <linearGradient id="unisono-rim" gradientUnits="userSpaceOnUse" x1="210" y1="0" x2="305" y2="490">
+      <stop offset="0" stop-color="#78BECD" stop-opacity="0.42"/>
+      <stop offset="0.46" stop-color="#5596C0" stop-opacity="0.09"/>
+      <stop offset="1" stop-color="#5079BC" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="unisono-left" gradientUnits="userSpaceOnUse" x1="111" y1="111" x2="205" y2="370">
+      <stop offset="0" stop-color="#94FFCE"/>
+      <stop offset="0.3" stop-color="#20E796"/>
+      <stop offset="0.62" stop-color="#00AE88"/>
+      <stop offset="0.84" stop-color="#006476"/>
+      <stop offset="1" stop-color="#012247"/>
+    </linearGradient>
+    <linearGradient id="unisono-leftLight" gradientUnits="userSpaceOnUse" x1="120" y1="99" x2="164" y2="258">
+      <stop offset="0" stop-color="#E2FFF0" stop-opacity="0.85"/>
+      <stop offset="0.55" stop-color="#6BFFBE" stop-opacity="0.39"/>
+      <stop offset="1" stop-color="#29FEB1" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="unisono-right" gradientUnits="userSpaceOnUse" x1="234" y1="433" x2="397" y2="85">
+      <stop offset="0" stop-color="#3F36EC"/>
+      <stop offset="0.23" stop-color="#185AFF"/>
+      <stop offset="0.57" stop-color="#039EFA"/>
+      <stop offset="0.84" stop-color="#20D5F9"/>
+      <stop offset="1" stop-color="#82F4FF"/>
+    </linearGradient>
+    <linearGradient id="unisono-blueEdge" gradientUnits="userSpaceOnUse" x1="308" y1="164" x2="360" y2="439">
+      <stop offset="0" stop-color="#0465DE" stop-opacity="0"/>
+      <stop offset="0.42" stop-color="#1344D6" stop-opacity="0.3"/>
+      <stop offset="0.77" stop-color="#2225D7" stop-opacity="0.47"/>
+      <stop offset="1" stop-color="#7134CC" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="unisono-wake" gradientUnits="userSpaceOnUse" x1="104" y1="367" x2="427" y2="107">
+      <stop offset="0" stop-color="#4962FF"/>
+      <stop offset="0.29" stop-color="#00CCFF"/>
+      <stop offset="0.68" stop-color="#87F9FF"/>
+      <stop offset="1" stop-color="#F2FFFF" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="unisono-sea" gradientUnits="userSpaceOnUse" x1="154" y1="368" x2="227" y2="441">
+      <stop offset="0" stop-color="#00B7FF" stop-opacity="0.83"/>
+      <stop offset="1" stop-color="#8354FF" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="unisono-glow" gradientUnits="userSpaceOnUse" x1="339" y1="93" x2="371" y2="170">
+      <stop offset="0" stop-color="#9DFFF2" stop-opacity="0.98"/>
+      <stop offset="1" stop-color="#D9FFFC" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="unisono-mint" gradientUnits="userSpaceOnUse" x1="120" y1="97" x2="145" y2="181">
+      <stop offset="0" stop-color="#F2FFF8" stop-opacity="1"/>
+      <stop offset="1" stop-color="#DEFFF0" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g id="unisono-background">
+    <path id="unisono-tile" fill="url(#unisono-depth)"
+      d="M256 0 C363 0 416 0 454 26 C467 35 477 45 486 58 C512 96 512 149 512 256 C512 363 512 416 486 454 C477 467 467 477 454 486 C416 512 363 512 256 512 C149 512 96 512 58 486 C45 477 35 467 26 454 C0 416 0 363 0 256 C0 149 0 96 26 58 C35 45 45 35 58 26 C96 0 149 0 256 0 Z"/>
+    <path id="unisono-edge" fill="none" stroke="url(#unisono-rim)" stroke-width="1.5" transform="translate(.75 .75) scale(.99707)"
+      d="M256 0 C363 0 416 0 454 26 C467 35 477 45 486 58 C512 96 512 149 512 256 C512 363 512 416 486 454 C477 467 467 477 454 486 C416 512 363 512 256 512 C149 512 96 512 58 486 C45 477 35 467 26 454 C0 416 0 363 0 256 C0 149 0 96 26 58 C35 45 45 35 58 26 C96 0 149 0 256 0 Z"/>
+  </g>
+  <g id="unisono-emerald">
+    <path id="unisono-port" fill="url(#unisono-left)"
+      d="M73 247 L110 135 C117 114 131 101 153 96 L217 81 C228 78 235 86 231 97 L178 259 C164 302 183 326 217 326 C252 326 275 300 287 264 L306 288 L245 396 L125 395 L81 361 C63 327 59 290 73 247 Z"/>
+    <path id="unisono-shine" fill="url(#unisono-leftLight)"
+      d="M73 247 L110 135 C117 114 131 101 153 96 L217 81 C228 78 235 86 231 97 C189 110 152 136 131 184 L69 327 C62 303 64 275 73 247 Z"/>
+    <path id="unisono-mint-rim" fill="url(#unisono-mint)"
+      d="M73 247 L110 135 C117 114 131 101 153 96 L217 81 C228 78 235 86 231 97 C232 89 228 82 217 85 L155 102 C136 107 124 120 117 140 Z"/>
+  </g>
+  <g id="unisono-blue">
+    <path id="unisono-starboard" fill="url(#unisono-right)"
+      d="M81 361 C168 407 258 352 287 264 L331 130 C338 109 352 96 374 91 L438 76 C449 73 456 81 452 92 L390 282 C358 380 290 435 196 435 C144 435 109 414 81 361 Z"/>
+    <path id="unisono-keel" fill="url(#unisono-blueEdge)"
+      d="M81 361 C171 432 314 381 367 257 C391 199 428 117 452 92 L390 282 C358 380 290 435 196 435 C144 435 109 414 81 361 Z"/>
+    <path id="unisono-lip" fill="url(#unisono-wake)"
+      d="M81 361 C168 407 258 352 287 264 L331 130 C338 109 352 96 374 91 L438 76 C449 73 456 81 452 92 C391 99 361 134 341 187 L303 283 C265 380 154 419 81 361 Z"/>
+    <path id="unisono-reflection" fill="url(#unisono-sea)"
+      d="M81 361 C110 407 151 427 201 427 C288 427 345 381 390 282 C358 380 290 435 196 435 C144 435 109 414 81 361 Z"/>
+    <path id="unisono-crest" fill="url(#unisono-glow)"
+      d="M287 264 L331 130 C338 109 352 96 374 91 L438 76 C449 73 456 81 452 92 C453 84 449 77 438 80 L376 97 C357 102 345 115 338 135 Z"/>
+  </g>
+</svg>

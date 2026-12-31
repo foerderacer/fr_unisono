@@ -51,9 +51,9 @@ npm install
 npm run tauri -- dev
 ```
 
-Optionally configure a build-time default Nextcloud server URL (see [.env.example](.env.example)):
+First launch defaults to `https://dock.foerderacer.de` (editable in Settings). Optionally override the build-time default Nextcloud server URL (see [.env.example](.env.example)):
 ```bash
-FR_DEFAULT_NEXTCLOUD_URL=https://cloud.example.com npm run tauri -- build
+FR_DEFAULT_NEXTCLOUD_URL=https://dock.foerderacer.de npm run tauri -- build
 ```
 
 ### Verification Commands

@@ -675,9 +675,17 @@ export function App() {
             <ErrorBanner error={error} />
           </div>
         ) : (
-          <p className="text-xs text-[var(--text-muted)]">
-            Loading workspace…
-          </p>
+          <div className="flex flex-col items-center gap-2.5">
+            <img
+              src="/unisono-logo.svg"
+              alt=""
+              className="h-9 w-9 select-none"
+              draggable={false}
+            />
+            <p className="text-xs text-[var(--text-muted)]">
+              Loading workspace…
+            </p>
+          </div>
         )}
       </div>
     );
