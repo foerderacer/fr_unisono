@@ -1,11 +1,13 @@
 import {
   BookOpen,
+  Bug,
   Check,
   Cloud,
   Cpu,
   Download,
   ExternalLink,
   Info,
+  Lightbulb,
   Loader2,
   LogOut,
   Palette,
@@ -46,6 +48,10 @@ import {
   enqueueWorkspaceConfigMutation,
   getLatestWorkspaceOverview,
 } from "../lib/workspaceConfigQueue";
+import {
+  openBugReport,
+  openFeatureRequest,
+} from "../lib/githubFeedback";
 import {
   GITHUB_RELEASES_URL,
   checkForAppUpdate,
@@ -1004,6 +1010,50 @@ export function SettingsView({
                 )}
               </div>
             )}
+
+            <div className="mt-4 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-xs font-medium text-[var(--text-primary)]">
+                  Feedback &amp; Issue Tracker
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  Report a bug or suggest a feature on GitHub with your app
+                  version and platform pre-filled.
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openBugReport({
+                      appVersion: overview.appVersion,
+                      platform: overview.platform,
+                      activeNav: "settings",
+                    }).catch((err) => setUpdateError(toUserFacingError(err)))
+                  }
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Bug className="h-3.5 w-3.5 text-[var(--status-danger-text)]" strokeWidth={1.5} />
+                  Report a Bug
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.5} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openFeatureRequest({
+                      appVersion: overview.appVersion,
+                      platform: overview.platform,
+                      activeNav: "settings",
+                    }).catch((err) => setUpdateError(toUserFacingError(err)))
+                  }
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Lightbulb className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
+                  Request a Feature
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
           </section>
         </form>
     </WorkspaceLayout>

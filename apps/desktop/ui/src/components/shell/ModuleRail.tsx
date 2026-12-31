@@ -2,11 +2,15 @@ import {
   Blocks,
   BookOpen,
   Box,
+  Bug,
   Cloud,
   CloudOff,
   Cpu,
+  ExternalLink,
   Folder,
   Landmark,
+  LifeBuoy,
+  Lightbulb,
   MessageSquare,
   MessageSquareText,
   Settings,
@@ -32,6 +36,8 @@ interface ModuleRailProps {
   quickChatOpen: boolean;
   onSelect: (id: ActiveNavItem) => void;
   onToggleQuickChat: () => void;
+  onReportBug: () => void;
+  onRequestFeature: () => void;
 }
 
 const PRIMARY_ORDER = ["files", "docs", "finance", "slicer", "talk"] as const;
@@ -81,9 +87,13 @@ export function ModuleRail({
   quickChatOpen,
   onSelect,
   onToggleQuickChat,
+  onReportBug,
+  onRequestFeature,
 }: ModuleRailProps) {
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
   const statusPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [feedbackPopoverOpen, setFeedbackPopoverOpen] = useState(false);
+  const feedbackPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!statusPopoverOpen) return;
@@ -113,6 +123,35 @@ export function ModuleRail({
       window.removeEventListener("keydown", onKey, true);
     };
   }, [statusPopoverOpen]);
+
+  useEffect(() => {
+    if (!feedbackPopoverOpen) return;
+    feedbackPopoverRef.current
+      ?.querySelector<HTMLButtonElement>('[role="dialog"] button')
+      ?.focus();
+    const onDown = (e: MouseEvent) => {
+      if (
+        feedbackPopoverRef.current &&
+        !feedbackPopoverRef.current.contains(e.target as Node)
+      ) {
+        setFeedbackPopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setFeedbackPopoverOpen(false);
+        feedbackPopoverRef.current?.querySelector("button")?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [feedbackPopoverOpen]);
 
   const byId = new Map(modules.map((m) => [m.id, m]));
   const primaryModules = PRIMARY_ORDER.map((id) => byId.get(id)).filter(
@@ -278,7 +317,10 @@ export function ModuleRail({
           <Tooltip label={connectionLabel} side="right">
             <button
               type="button"
-              onClick={() => setStatusPopoverOpen((v) => !v)}
+              onClick={() => {
+                setFeedbackPopoverOpen(false);
+                setStatusPopoverOpen((v) => !v);
+              }}
               aria-label={connectionLabel}
               aria-haspopup="dialog"
               aria-expanded={statusPopoverOpen}
@@ -344,6 +386,73 @@ export function ModuleRail({
                 <Settings className="h-3 w-3" strokeWidth={1.5} />
                 Manage connection
               </button>
+            </div>
+          )}
+        </div>
+
+        <div ref={feedbackPopoverRef} className="relative">
+          <Tooltip label="Feedback & Bugs" side="right">
+            <button
+              type="button"
+              onClick={() => {
+                setStatusPopoverOpen(false);
+                setFeedbackPopoverOpen((v) => !v);
+              }}
+              aria-label="Feedback and bug reports"
+              aria-haspopup="dialog"
+              aria-expanded={feedbackPopoverOpen}
+              className={`relative flex h-8 w-8 items-center justify-center rounded-md transition-colors focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)] ${
+                feedbackPopoverOpen
+                  ? "border border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <LifeBuoy className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          </Tooltip>
+
+          {feedbackPopoverOpen && (
+            <div
+              role="dialog"
+              aria-label="Feedback and bug reports"
+              className="absolute bottom-0 left-11 z-50 w-56 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2.5 text-left text-xs shadow-lg"
+            >
+              <p className="font-medium text-[var(--text-primary)]">
+                Send Feedback
+              </p>
+              <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                Opens a pre-filled form on GitHub.
+              </p>
+              <div className="mt-2.5 flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedbackPopoverOpen(false);
+                    onReportBug();
+                  }}
+                  className="flex h-7 w-full items-center justify-between gap-2 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Bug className="h-3.5 w-3.5 text-[var(--status-danger-text)]" strokeWidth={1.5} />
+                    Report a Bug
+                  </span>
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.5} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedbackPopoverOpen(false);
+                    onRequestFeature();
+                  }}
+                  className="flex h-7 w-full items-center justify-between gap-2 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lightbulb className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.5} />
+                    Request a Feature
+                  </span>
+                  <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.5} />
+                </button>
+              </div>
             </div>
           )}
         </div>
