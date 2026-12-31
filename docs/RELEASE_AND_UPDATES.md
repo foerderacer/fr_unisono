@@ -2,6 +2,10 @@
 
 This guide covers how **FR Unisono** builds cross-platform releases and delivers cryptographically verified updates via GitHub Releases.
 
+## Upgrading from FR Universal App to FR Unisono v0.2.0
+
+FR Unisono uses a separate local profile. Before switching, sync your drafts to Nextcloud and export local records where possible. Keep the old app and its data until you have verified your files and records. Sign in again in **Settings > Nextcloud**. Local drafts, ledgers, workflows, printer presets, preferences and stored credentials do not transfer automatically.
+
 ## 1. Installer Format & Platform Support
 
 - **Windows (primary verified target):** NSIS per-user installer (`-setup.exe`, `installMode: "currentUser"`), installed under `%LOCALAPPDATA%\Programs\`. Updates install in passive mode (compact progress dialog, no UAC elevation) and work for non-admin accounts.

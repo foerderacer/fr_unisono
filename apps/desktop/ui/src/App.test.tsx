@@ -10,6 +10,10 @@ vi.mock("./views/FilesView", () => ({
   FilesView: ({ onOpenInDocs }: { onOpenInDocs?: unknown }) =>
     onOpenInDocs ? "Open in Docs" : "Files only",
 }));
+vi.mock("./views/DocsView", () => ({
+  DocsView: ({ onRevealInFiles }: { onRevealInFiles?: unknown }) =>
+    onRevealInFiles ? "Reveal in Files" : "Docs only",
+}));
 vi.mock("./views/FinanceView", () => ({ FinanceView: () => "Finance" }));
 vi.mock("./views/McpView", () => ({ McpView: () => null }));
 vi.mock("./views/TalkView", () => ({ TalkView: () => null }));
@@ -47,6 +51,15 @@ async function click(label: string) {
   await act(async () => target!.click());
 }
 
+const byText = (text: string) =>
+  [...host.querySelectorAll("button")].find((b) => b.textContent === text);
+
+async function clickText(text: string) {
+  const target = byText(text);
+  expect(target, text).toBeTruthy();
+  await act(async () => target!.click());
+}
+
 async function shortcut(key: string) {
   await act(async () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, key }));
@@ -75,8 +88,7 @@ it("lets users hide every module, reopen Settings on restart, and restore the ra
   await click("FR Unisono");
   expect(button("Settings")?.getAttribute("aria-current")).toBe("page");
   expect(host.querySelectorAll('aside[aria-label="Workspace modules"] nav button[aria-current=page]')).toHaveLength(0);
-  const restore = [...host.querySelectorAll("button")].find((b) => b.textContent === "Show all");
-  await act(async () => restore!.click());
+  await clickText("Show all");
   for (const label of labels) expect(button(label)).toBeTruthy();
   expect(readHiddenModules()).toEqual([]);
 });
@@ -113,6 +125,7 @@ it("keeps sign-in and the running server switch accessible with Files and MCP hi
   saveHiddenModules(["files", "docs", "mcp"]);
   await act(async () => root.render(<App />));
   await click("Settings");
+  await shortcut("7");
   expect(host.textContent).toContain("Sign in to Nextcloud");
   expect(button("Enable Local MCP Server")?.getAttribute("aria-checked")).toBe("true");
 });
@@ -125,4 +138,48 @@ it("recovers from invalid preferences and warns when storage is unavailable", as
   await click("Show Files");
   expect(button("Files")).toBeNull();
   expect(host.querySelector("#settings-modules [role=alert]")).toBeTruthy();
+});
+
+it("removes the Docs handoff to hidden Files and restores it when enabled", async () => {
+  saveHiddenModules(["files"]);
+  await act(async () => {
+    root.render(<App />);
+    await vi.dynamicImportSettled();
+  });
+  expect(host.textContent).toContain("Docs only");
+  await click("Settings");
+  await click("Show Files");
+  await click("Docs");
+  expect(host.textContent).toContain("Reveal in Files");
+});
+
+it("keeps server setup accessible and ignores obsolete hidden IDs", async () => {
+  const overview = await workspace.loadWorkspaceOverview();
+  overview.connectionStatus = { state: "notConfigured" };
+  overview.config.nextcloudUrl = "";
+  vi.spyOn(workspace, "loadWorkspaceOverview").mockResolvedValue(overview);
+  saveHiddenModules(["retired"]);
+  await act(async () => root.render(<App />));
+  await click("Settings");
+  expect(byText("Show all")?.disabled).toBe(true);
+  await click("Show Files");
+  expect(host.querySelector("#nextcloud-url")).toBeTruthy();
+  expect(byText("Sign in to Nextcloud")).toBeUndefined();
+});
+
+it("can reopen or cancel a pending login from Settings with Files hidden", async () => {
+  const overview = await workspace.loadWorkspaceOverview();
+  overview.connectionStatus = { state: "signedOut", serverUrl: overview.config.nextcloudUrl };
+  const loginPendingUrl = "https://cloud.example.com/login";
+  vi.spyOn(workspace, "loadWorkspaceOverview").mockResolvedValue({ ...overview, loginPendingUrl });
+  const open = vi.spyOn(workspace, "openExternalUrl").mockResolvedValue(undefined);
+  const cancel = vi.spyOn(workspace, "cancelNextcloudLogin").mockResolvedValue(overview);
+  saveHiddenModules(["files", "docs"]);
+  await act(async () => root.render(<App />));
+  await click("Settings");
+  await clickText("Open browser again");
+  expect(open).toHaveBeenCalledWith(loginPendingUrl);
+  await clickText("Cancel");
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(byText("Sign in to Nextcloud")).toBeTruthy();
 });

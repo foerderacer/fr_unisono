@@ -713,7 +713,7 @@ export function SettingsView({
               <h2 id="modules-title" className="text-xs font-medium">Modules</h2>
               <button
                 type="button"
-                disabled={hiddenModules.length === 0 && !visibilityError}
+                disabled={!visibilityError && !overview.modules.some((mod) => hiddenModules.includes(mod.id))}
                 onClick={() => onVisibilityChange([])}
                 className="rounded px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] enabled:hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
