@@ -1756,16 +1756,31 @@ pub async fn finance_mail(
 #[specta::specta]
 pub async fn finance_attachment_preview(
     state: State<'_, AppState>,
-    path: String,
+    candidate_id: String,
 ) -> Result<String, UserFacingError> {
     let ledger = state.finance_ledger.clone();
+    let scope = state.require_active_account_scope()?;
     tokio::task::spawn_blocking(move || -> fr_core::Result<String> {
-        let bytes = ledger.read_cached_attachment(&path)?;
+        let bytes = ledger.read_candidate_attachment(&scope, &candidate_id)?;
         Ok(BASE64.encode(bytes))
     })
     .await
     .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
     .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn finance_attachment_path(
+    state: State<'_, AppState>,
+    candidate_id: String,
+) -> Result<String, UserFacingError> {
+    let ledger = state.finance_ledger.clone();
+    let scope = state.require_active_account_scope()?;
+    tokio::task::spawn_blocking(move || ledger.cached_candidate_path(&scope, &candidate_id))
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
 }
 
 #[tauri::command]

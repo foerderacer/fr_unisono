@@ -10,6 +10,7 @@ use url::Url;
 use crate::{ensure_same_origin, login_flow_v2_endpoint, normalize_server_url};
 
 const KEYRING_SERVICE: &str = "de.foerderacer.fr-unisono.nextcloud";
+const LEGACY_KEYRING_SERVICE: &str = "de.foerderacer.fr-universal-app.nextcloud";
 
 /// Authenticated Nextcloud app-password credentials.
 /// Implements a redacted [`fmt::Debug`] so secrets never leak into logs or error reports.
@@ -215,8 +216,12 @@ impl KeyringCredentialStore {
     }
 
     fn entry(server_url: &str, login_name: &str) -> Result<keyring::Entry> {
+        Self::entry_for(KEYRING_SERVICE, server_url, login_name)
+    }
+
+    fn entry_for(service: &str, server_url: &str, login_name: &str) -> Result<keyring::Entry> {
         let normalized = normalize_server_url(server_url)?;
-        keyring::Entry::new(KEYRING_SERVICE, &account_key(&normalized, login_name))
+        keyring::Entry::new(service, &account_key(&normalized, login_name))
             .map_err(|err| FrError::Other(format!("failed to access OS credential store: {err}")))
     }
 }
@@ -238,7 +243,24 @@ impl CredentialStore for KeyringCredentialStore {
                 login_name: login_name.to_owned(),
                 app_password,
             })),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring::Error::NoEntry) => {
+                // One-time upgrade from FR Universal App development builds.
+                let legacy = Self::entry_for(LEGACY_KEYRING_SERVICE, &normalized, login_name)?;
+                match legacy.get_password() {
+                    Ok(app_password) => {
+                        let _ = entry.set_password(&app_password);
+                        Ok(Some(NextcloudCredentials {
+                            server_url: normalized,
+                            login_name: login_name.to_owned(),
+                            app_password,
+                        }))
+                    }
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(err) => Err(FrError::Other(format!(
+                        "failed to read credential from OS keychain: {err}"
+                    ))),
+                }
+            }
             Err(err) => Err(FrError::Other(format!(
                 "failed to read credential from OS keychain: {err}"
             ))),
@@ -248,6 +270,8 @@ impl CredentialStore for KeyringCredentialStore {
     fn delete(&self, server_url: &str, login_name: &str) -> Result<()> {
         let normalized = normalize_server_url(server_url)?;
         let entry = Self::entry(&normalized, login_name)?;
+        let legacy = Self::entry_for(LEGACY_KEYRING_SERVICE, &normalized, login_name)?;
+        let _ = legacy.delete_credential();
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(FrError::Other(format!(

@@ -185,6 +185,20 @@ impl FinanceLedger {
         {
             std::fs::create_dir_all(parent)?;
         }
+        // One-time upgrade from FR Universal App development builds.
+        if !path.exists()
+            && let Some(legacy) = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+                .map(|p| p.data_local_dir().join("finance.sqlite"))
+            && legacy.exists()
+        {
+            let _ = std::fs::copy(&legacy, &path);
+            for suffix in ["-wal", "-shm"] {
+                let from = legacy.with_extension(format!("sqlite{suffix}"));
+                if from.exists() {
+                    let _ = std::fs::copy(from, path.with_extension(format!("sqlite{suffix}")));
+                }
+            }
+        }
         let conn = Connection::open(&path).map_err(sqlite_err)?;
         conn.execute_batch(
             "
@@ -336,6 +350,29 @@ impl FinanceLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = conn.transaction().map_err(sqlite_err)?;
         if let Some(candidate) = candidate {
+            // Re-check duplicates inside the insert transaction so two workers
+            // cannot add the same supplier + invoice number concurrently.
+            if let Some(number) = description
+                .split("Invoice ")
+                .nth(1)
+                .and_then(|s| s.split(" · ").next())
+                && number.len() >= 2
+            {
+                let existing: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM finance_entries
+                         WHERE account_scope=?1 AND kind='invoice' AND vendor=?2
+                           AND description LIKE ?3",
+                        params![account_scope, vendor, format!("Invoice {number} ·%")],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if existing > 0 {
+                    return Err(FrError::InvalidInput(
+                        "This invoice is already in the ledger.".into(),
+                    ));
+                }
+            }
             mail::resolve(&transaction, account_scope, candidate, &id)?;
         }
         let created_raw: Option<String> = transaction

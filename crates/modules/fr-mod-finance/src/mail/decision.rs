@@ -155,6 +155,13 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
                 -10,
             );
         }
+    } else {
+        add!(
+            "Math check",
+            CheckStatus::Warning,
+            "Net, VAT and gross amounts could not all be verified.",
+            0,
+        );
     }
     match fields.recipient.as_deref() {
         Some(r)
@@ -176,7 +183,7 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
         ),
         None => add!(
             "Billing address",
-            CheckStatus::Info,
+            CheckStatus::Warning,
             "Recipient could not be checked automatically.",
             0,
         ),
@@ -190,7 +197,12 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
     if known_vendor {
         add!("Supplier", CheckStatus::Pass, "Known supplier.", 10);
     } else {
-        add!("Supplier", CheckStatus::Info, "New supplier.", 0);
+        add!(
+            "Supplier",
+            CheckStatus::Warning,
+            "New or unverified supplier.",
+            0,
+        );
     }
     if let Some(iban) = fields.iban.as_deref() {
         let compact: String = iban.chars().filter(|c| !c.is_whitespace()).collect();
@@ -236,10 +248,8 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
     let blocking = checks
         .iter()
         .any(|c| matches!(c.status, CheckStatus::Warning | CheckStatus::Fail));
-    let auto_add = !blocking
-        && score >= AUTO_THRESHOLD
-        && fields.kind == DocumentKind::Invoice
-        && (fields.structured || math_ok || fields.gross_cents.is_some());
+    let auto_add =
+        !blocking && score >= AUTO_THRESHOLD && math_ok && fields.kind == DocumentKind::Invoice;
 
     let summary = if auto_add {
         "Verified automatically · added to ledger as Pending"
@@ -285,9 +295,21 @@ mod tests {
         }
     }
 
+    fn verified_history() -> History {
+        let mut history = History::default();
+        history
+            .vendors
+            .insert(normalize_key("Example Components GmbH"));
+        history.vendor_ibans.insert(
+            normalize_key("Example Components GmbH"),
+            "DE89370400440532013000".into(),
+        );
+        history
+    }
+
     #[test]
     fn verified_structured_invoice_is_added_automatically() {
-        let result = assess(&invoice(), &History::default());
+        let result = assess(&invoice(), &verified_history());
         assert!(result.auto_add, "{:?}", result.checks);
         assert!(result.score >= AUTO_THRESHOLD);
         assert!(
@@ -318,13 +340,18 @@ mod tests {
         let result = assess(&mismatch, &History::default());
         assert!(!result.auto_add);
         assert!(result.checks.iter().any(|c| c.name == "Math check"));
+
+        let mut incomplete = invoice();
+        incomplete.net_cents = None;
+        assert!(!assess(&incomplete, &verified_history()).auto_add);
+        assert!(!assess(&invoice(), &History::default()).auto_add);
     }
 
     #[test]
     fn recipient_email_variant_is_recognized() {
         let mut fields = invoice();
         fields.recipient = Some("foerde.racer@fh-kiel.de".into());
-        let result = assess(&fields, &History::default());
+        let result = assess(&fields, &verified_history());
         assert!(result.auto_add);
         assert!(
             result

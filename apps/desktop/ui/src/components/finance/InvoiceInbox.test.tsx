@@ -10,6 +10,7 @@ vi.mock(import("../../lib/financeClient"), async (importOriginal) => ({
   ...(await importOriginal()),
   financeMail: vi.fn(),
   financeAttachmentPreview: vi.fn(),
+  financeAttachmentPath: vi.fn(),
 }));
 
 it("opens a candidate for review without dismissing or saving it", async () => {

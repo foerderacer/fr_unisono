@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { InvoiceCandidate, InvoiceLabel, MailAction, MailReview_Serialize } from "../../bindings/tauri";
-import { financeAttachmentPreview, financeMail, formatCurrencyCents } from "../../lib/financeClient";
+import { financeAttachmentPath, financeAttachmentPreview, financeMail, formatCurrencyCents } from "../../lib/financeClient";
 import { toUserFacingError } from "../../lib/workspaceClient";
 import { Modal } from "../ui/Modal";
 import { IconButton } from "../ui/Tooltip";
@@ -34,24 +34,42 @@ export function InvoiceInbox({ editing, onReview }: {
   const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const generation = useRef(0);
+  const previewGeneration = useRef(0);
 
-  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+  useEffect(() => () => {
+    previewGeneration.current++;
+    URL.revokeObjectURL(preview?.url ?? "");
+  }, [preview]);
+
+  const close = useCallback(() => {
+    previewGeneration.current++;
+    setPreview((old) => {
+      if (old) URL.revokeObjectURL(old.url);
+      return null;
+    });
+    setOpen(false);
+  }, []);
 
   const showPdf = useCallback(async (item: InvoiceCandidate) => {
     if (!item.attachmentPath) return;
+    const request = ++previewGeneration.current;
     setPreviewBusy(true);
     setError("");
     try {
-      const base64 = await financeAttachmentPreview(item.attachmentPath);
+      const base64 = await financeAttachmentPreview(item.id);
       const binary = atob(base64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      if (request !== previewGeneration.current) {
+        URL.revokeObjectURL(url);
+        return;
+      }
       setPreview((old) => { if (old) URL.revokeObjectURL(old.url); return { id: item.id, url }; });
     } catch (err) {
-      setError(toUserFacingError(err).message);
+      if (request === previewGeneration.current) setError(toUserFacingError(err).message);
     } finally {
-      setPreviewBusy(false);
+      if (request === previewGeneration.current) setPreviewBusy(false);
     }
   }, []);
 
@@ -99,13 +117,13 @@ export function InvoiceInbox({ editing, onReview }: {
         {(mail?.problem || error) && <span className="text-[var(--status-warning)]">!</span>}
       </button>
       {open && createPortal(
-        <Modal ariaLabel="Invoice inbox" onClose={() => setOpen(false)} closeOnScrim={!busy}>
+        <Modal ariaLabel="Invoice inbox" onClose={close} closeOnScrim={!busy}>
           <div className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-sidebar)] text-xs text-[var(--text-primary)] shadow-xl ${preview ? "max-w-4xl" : "max-w-2xl"}`}>
             <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-4">
               <Inbox className="h-4 w-4" />
               <h2 className="flex-1 font-medium">Invoice inbox</h2>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <IconButton label="Close" onClick={() => setOpen(false)}><X className="h-4 w-4" /></IconButton>
+              <IconButton label="Close" onClick={close}><X className="h-4 w-4" /></IconButton>
             </div>
             <div className="space-y-4 overflow-y-auto p-4">
               {(error || mail?.problem) && <p role="alert" className="text-[var(--status-warning)]">{error || mail?.problem}</p>}
@@ -293,7 +311,9 @@ export function InvoiceInbox({ editing, onReview }: {
                           <button
                             className={button}
                             disabled={busy}
-                            onClick={() => void openPath(item.attachmentPath!).catch(() => setError("Couldn't open the original attachment."))}
+                            onClick={() => void financeAttachmentPath(item.id)
+                            .then((path) => openPath(path))
+                            .catch(() => setError("Couldn't open the original attachment."))}
                           >
                             Open original
                           </button>

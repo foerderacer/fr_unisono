@@ -175,7 +175,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
             message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
             received TEXT NOT NULL, body TEXT, attachments_json TEXT,
-            done INTEGER NOT NULL DEFAULT 0,
+            done INTEGER NOT NULL DEFAULT 0, next_try INTEGER,
             UNIQUE(scope, mailbox, message_id)
         );
         CREATE INDEX IF NOT EXISTS finance_staging_queue
@@ -197,6 +197,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("fingerprint", "TEXT"),
         ("body", "TEXT"),
         ("attachments_json", "TEXT"),
+        ("auto_added", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !columns.iter().any(|c| c == column) {
             conn.execute(
@@ -205,6 +206,20 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             )
             .map_err(sqlite_err)?;
         }
+    }
+    let staging_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(finance_mail_staging)")
+        .map_err(sqlite_err)?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sqlite_err)?;
+    if !staging_columns.iter().any(|c| c == "next_try") {
+        conn.execute(
+            "ALTER TABLE finance_mail_staging ADD COLUMN next_try INTEGER",
+            [],
+        )
+        .map_err(sqlite_err)?;
     }
     Ok(())
 }
@@ -240,19 +255,33 @@ pub(super) fn resolve(conn: &Connection, scope: &str, id: &str, decision: &str) 
     Ok(())
 }
 
-const JEV_SERVICE: &str = "de.foerderacer.fr-universal-app.finance.jev";
+const FINANCE_SERVICE: &str = "de.foerderacer.fr-unisono.finance";
+const LEGACY_FINANCE_SERVICE: &str = "de.foerderacer.fr-universal-app.finance";
+const JEV_SERVICE: &str = "de.foerderacer.fr-unisono.finance.jev";
+const LEGACY_JEV_SERVICE: &str = "de.foerderacer.fr-universal-app.finance.jev";
 const JEV_KEY_ID: &str = "typesafe-api-key";
 
-fn jev_credential() -> Result<keyring::Entry> {
-    keyring::Entry::new(JEV_SERVICE, JEV_KEY_ID).map_err(|_| invalid(KEY_ERROR))
+fn jev_credential(scope: &str) -> Result<keyring::Entry> {
+    let account = format!("{:x}:jev", Sha256::digest(scope.as_bytes()));
+    keyring::Entry::new(JEV_SERVICE, &account).map_err(|_| invalid(KEY_ERROR))
 }
 
-fn jev_api_key() -> Result<Option<String>> {
-    match jev_credential()?.get_password() {
-        Ok(key) => Ok(Some(key)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(invalid(KEY_ERROR)),
+/// Jev opt-in and credentials are scoped to the signed-in account; falls back
+/// once to legacy/global entries for upgrades and migrates them into scope.
+fn jev_api_key(scope: &str) -> Result<Option<String>> {
+    let scoped = jev_credential(scope)?;
+    if let Ok(key) = scoped.get_password() {
+        return Ok(Some(key));
     }
+    for (service, account) in [(JEV_SERVICE, JEV_KEY_ID), (LEGACY_JEV_SERVICE, JEV_KEY_ID)] {
+        if let Ok(entry) = keyring::Entry::new(service, account)
+            && let Ok(key) = entry.get_password()
+        {
+            let _ = scoped.set_password(&key);
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
 }
 
 impl MailLogin {
@@ -262,8 +291,27 @@ impl MailLogin {
     }
 
     fn credential(&self, scope: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new("de.foerderacer.fr-universal-app.finance", &self.key(scope))
-            .map_err(|_| invalid(KEY_ERROR))
+        keyring::Entry::new(FINANCE_SERVICE, &self.key(scope)).map_err(|_| invalid(KEY_ERROR))
+    }
+
+    fn password(&self, scope: &str) -> Result<Option<String>> {
+        let entry = self.credential(scope)?;
+        match entry.get_password() {
+            Ok(password) => Ok(Some(password)),
+            Err(keyring::Error::NoEntry) => {
+                let legacy = keyring::Entry::new(LEGACY_FINANCE_SERVICE, &self.key(scope))
+                    .map_err(|_| invalid(KEY_ERROR))?;
+                match legacy.get_password() {
+                    Ok(password) => {
+                        let _ = entry.set_password(&password);
+                        Ok(Some(password))
+                    }
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(_) => Err(invalid(KEY_ERROR)),
+                }
+            }
+            Err(_) => Err(invalid(KEY_ERROR)),
+        }
     }
 }
 
@@ -276,7 +324,7 @@ impl FinanceLedger {
             more: false,
             problem: None,
             auto_added: 0,
-            jev_connected: jev_api_key()?.is_some(),
+            jev_connected: jev_api_key(scope)?.is_some(),
             candidates: Vec::new(),
         };
         db.query_row(
@@ -295,7 +343,7 @@ impl FinanceLedger {
         review.auto_added = db
             .query_row(
                 "SELECT count(*) FROM finance_candidates
-                 WHERE scope=?1 AND decision IS NOT NULL AND decision != 'dismissed'",
+                 WHERE scope=?1 AND auto_added=1",
                 [scope],
                 |r| r.get(0),
             )
@@ -332,11 +380,11 @@ impl FinanceLedger {
                 if api_key.len() < 16 || api_key.bytes().any(|b| b.is_ascii_control()) {
                     return Err(invalid("Enter a valid TypeSafe API key."));
                 }
-                jev_credential()?
+                jev_credential(scope)?
                     .set_password(&api_key)
                     .map_err(|_| invalid(KEY_ERROR))
             }
-            MailAction::ClearJevKey => match jev_credential()?.delete_credential() {
+            MailAction::ClearJevKey => match jev_credential(scope)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(_) => Err(invalid(KEY_ERROR)),
             },
@@ -365,6 +413,11 @@ impl FinanceLedger {
             MailAction::Disconnect => {
                 let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
                 if let Some((login, _)) = self.connection(scope, false)? {
+                    let _ = keyring::Entry::new(LEGACY_FINANCE_SERVICE, &login.key(scope))
+                        .and_then(|e| e.delete_credential());
+                    if let Ok(entry) = jev_credential(scope) {
+                        let _ = entry.delete_credential();
+                    }
                     match login.credential(scope)?.delete_credential() {
                         Ok(()) | Err(keyring::Error::NoEntry) => (),
                         Err(_) => return Err(invalid(KEY_ERROR)),
@@ -410,14 +463,14 @@ impl FinanceLedger {
             return Ok(());
         };
         login.server = exchange::origin(&login.server).map_err(invalid)?;
-        let result = login
-            .credential(scope)
-            .map_err(|_| KEY_ERROR)
-            .and_then(|entry| entry.get_password().map_err(|_| KEY_ERROR))
-            .and_then(|secret| {
-                login.password = secret;
-                exchange::read(&login, &cursor)
-            });
+        let result = (|| -> std::result::Result<exchange::Page, &'static str> {
+            let secret = login
+                .password(scope)
+                .map_err(|_| KEY_ERROR)?
+                .ok_or(KEY_ERROR)?;
+            login.password = secret;
+            exchange::read(&login, &cursor)
+        })();
         match result {
             Ok(page) => self.save_page(scope, &login, page),
             Err(problem) => {

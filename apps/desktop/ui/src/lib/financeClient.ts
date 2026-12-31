@@ -41,10 +41,16 @@ export async function financeMail(action: MailAction | null = null) {
   return commands.financeMail(action);
 }
 
-/** Returns base64-encoded bytes of a cached invoice attachment for inline preview. */
-export async function financeAttachmentPreview(path: string): Promise<string> {
+/** Returns base64-encoded bytes of the active account's cached attachment. */
+export async function financeAttachmentPreview(candidateId: string): Promise<string> {
   if (!isTauri()) requireDesktop("Previewing invoice attachments");
-  return commands.financeAttachmentPreview(path);
+  return commands.financeAttachmentPreview(candidateId);
+}
+
+/** Resolves the cached original path for the active account's candidate. */
+export async function financeAttachmentPath(candidateId: string): Promise<string> {
+  if (!isTauri()) requireDesktop("Opening invoice attachments");
+  return commands.financeAttachmentPath(candidateId);
 }
 
 export async function deleteFinanceEntry(entryId: string): Promise<void> {

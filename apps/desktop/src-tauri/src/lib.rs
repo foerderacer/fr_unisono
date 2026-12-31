@@ -3,6 +3,7 @@ pub mod state;
 
 use std::sync::Arc;
 
+use fr_core::AppEvent;
 use fr_preview::MediaProxyServer;
 use specta_typescript::Typescript;
 #[cfg(not(debug_assertions))]
@@ -65,6 +66,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::list_finance_entries,
         commands::finance_mail,
         commands::finance_attachment_preview,
+        commands::finance_attachment_path,
         commands::upsert_finance_entry,
         commands::delete_finance_entry,
         commands::get_finance_summary,
@@ -230,8 +232,16 @@ pub fn run() {
                             ledger.analyze_inbox(&scope, 6)
                         })
                         .await;
-                        if !matches!(result, Ok(Ok(_))) {
-                            tracing::warn!("Could not analyze Finance invoice candidates");
+                        match result {
+                            Ok(Ok(added)) => {
+                                for entry_id in added {
+                                    state.events.publish(AppEvent::FinanceEntryChanged {
+                                        entry_id,
+                                        timestamp: chrono::Utc::now(),
+                                    });
+                                }
+                            }
+                            _ => tracing::warn!("Could not analyze Finance invoice candidates"),
                         }
                     }
                 }

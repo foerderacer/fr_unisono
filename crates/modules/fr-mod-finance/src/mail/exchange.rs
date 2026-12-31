@@ -13,6 +13,8 @@ const NETWORK: &str = "Couldn't reach Exchange securely. Check the server and yo
 const UNSUPPORTED: &str =
     "This installation can't use Exchange sign-in. Please update the desktop app.";
 const INVALID: &str = "Exchange didn't return the expected mailbox data. Check the mail server.";
+const OVERSIZED: &str =
+    "The mailbox response was too large to process. The last completed batch is saved.";
 pub(super) const AUTH: &str = "Exchange declined access. Check the login and ask your IT team if this mailbox allows Exchange Web Services.";
 const LIMIT: usize = 16 * 1024 * 1024;
 const ATTACHMENT_LIMIT: usize = 20 * 1024 * 1024;
@@ -62,7 +64,7 @@ fn transport_error(error: curl::Error) -> &'static str {
     } else if error.is_operation_timedout() {
         "Exchange took too long to respond. Try again later."
     } else if error.is_write_error() {
-        "The mailbox response was too large to process. The last completed batch is saved."
+        OVERSIZED
     } else {
         NETWORK
     }
@@ -234,7 +236,8 @@ fn get_item(
 ) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     for group in ids.chunks(10) {
-        let xml = send(
+        let group_expected = group.len();
+        let xml = match send(
             "GetItem",
             &format!(
                 r#"
@@ -246,7 +249,19 @@ fn get_item(
             </t:AdditionalProperties></m:ItemShape><m:ItemIds>{}</m:ItemIds>"#,
                 group.concat()
             ),
-        )?;
+        ) {
+            Ok(xml) => xml,
+            // Split an oversized batch so one huge message cannot stall the cursor.
+            Err(err) if err == OVERSIZED && group.len() > 1 => {
+                let mid = group.len() / 2;
+                let mut left = get_item(send, &group[..mid])?;
+                let mut right = get_item(send, &group[mid..])?;
+                left.append(&mut right);
+                continue;
+            }
+            Err(err) if err == OVERSIZED => continue,
+            Err(err) => return Err(err),
+        };
         let repaired;
         let items = match Document::parse(&xml) {
             Ok(doc) => doc,
@@ -259,7 +274,7 @@ fn get_item(
             .descendants()
             .filter(|n| n.has_tag_name("GetItemResponseMessage"))
             .collect::<Vec<_>>();
-        if results.len() != group.len() {
+        if results.len() != group_expected {
             return Err(INVALID);
         }
         for item in results {

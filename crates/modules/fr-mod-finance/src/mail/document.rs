@@ -189,7 +189,6 @@ pub(super) fn parse_attachment(
 /// Prefer Poppler's `pdftotext` when installed; fall back to the bundled Rust
 /// extractor everywhere else. Reads from stdin so no temporary file is needed.
 fn pdf_text(bytes: &[u8]) -> Option<String> {
-    use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new("pdftotext")
         .args(["-layout", "-enc", "UTF-8", "-", "-"])
@@ -198,11 +197,38 @@ fn pdf_text(bytes: &[u8]) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    child.stdin.as_mut()?.write_all(bytes).ok()?;
-    child.stdin.take();
-    let output = child.wait_with_output().ok()?;
-    if output.status.success() {
-        String::from_utf8(output.stdout).ok()
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let mut stdin = child.stdin.take()?;
+    let data = bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+    });
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let deadline = Duration::from_secs(15);
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        while started.elapsed() < deadline {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > 4 * 1024 * 1024 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if started.elapsed() >= deadline {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    let _ = writer.join();
+    if status.success() {
+        String::from_utf8(out).ok()
     } else {
         None
     }
@@ -337,12 +363,19 @@ fn from_xml(text: &str) -> InvoiceFields {
             .and_then(|n| child_text(n, "RegistrationName"));
         f.recipient = customer.map(str::to_owned);
     } else {
-        f.invoice_number = root
+        let exchanged = root
             .descendants()
-            .find(|n| local_name(*n) == "ExchangedDocument")
+            .find(|n| local_name(*n) == "ExchangedDocument");
+        f.invoice_number = exchanged
             .and_then(|n| child_text(n, "ID"))
             .filter(|s| !s.starts_with("urn:"))
             .map(str::to_owned);
+        if exchanged
+            .and_then(|n| child_text(n, "TypeCode"))
+            .is_some_and(|code| code == "381")
+        {
+            f.kind = DocumentKind::CreditNote;
+        }
         f.issue_date = child_text(root, "DateTimeString").and_then(normalize_date);
         f.due_date = root
             .descendants()
@@ -351,16 +384,22 @@ fn from_xml(text: &str) -> InvoiceFields {
             .and_then(normalize_date);
         f.vendor = root
             .descendants()
-            .find(|n| local_name(*n) == "AccountingSupplierParty")
+            .find(|n| local_name(*n) == "SellerTradeParty")
             .and_then(|n| {
                 ["RegistrationName", "Name"]
                     .iter()
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        f.gross_cents =
+        let gross =
             child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
-        f.net_cents = child_text(root, "NetTotalAmount").and_then(parse_cents);
+        let prepaid = child_text(root, "PrepaidAmount")
+            .and_then(parse_cents)
+            .unwrap_or(0);
+        f.gross_cents = gross.map(|total| total - prepaid);
+        f.net_cents = child_text(root, "TaxBasisTotalAmount")
+            .or_else(|| child_text(root, "NetTotalAmount"))
+            .and_then(parse_cents);
         f.vat_cents = child_text(root, "TaxTotalAmount").and_then(parse_cents);
         f.iban = child_text(root, "IBANID")
             .or_else(|| {
@@ -375,8 +414,12 @@ fn from_xml(text: &str) -> InvoiceFields {
             .or_else(|| child_text(root, "InvoiceCurrencyCode").map(str::to_owned));
         f.recipient = root
             .descendants()
-            .find(|n| local_name(*n) == "AccountingCustomerParty")
-            .and_then(|n| child_text(n, "RegistrationName"))
+            .find(|n| local_name(*n) == "BuyerTradeParty")
+            .and_then(|n| {
+                ["RegistrationName", "Name"]
+                    .iter()
+                    .find_map(|name| child_text(n, name))
+            })
             .map(str::to_owned);
     }
     if f.currency.is_none() {
@@ -671,6 +714,9 @@ fn parse_cents(raw: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
+    let negative = s.starts_with('-') || s.starts_with("EUR -");
+    let s =
+        s.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == '-');
     let first = s.rfind([',', '.'])?;
     let (whole_part, frac_part) = s.split_at(first);
     let frac = &frac_part[1..];
@@ -691,7 +737,8 @@ fn parse_cents(raw: &str) -> Option<i64> {
     }
     let units: i64 = digits.parse().ok()?;
     let cents_num: i64 = cents.parse().ok()?;
-    units.checked_mul(100)?.checked_add(cents_num)
+    let total = units.checked_mul(100)?.checked_add(cents_num)?;
+    Some(if negative { -total } else { total })
 }
 
 #[cfg(test)]
@@ -728,6 +775,46 @@ mod tests {
         assert_eq!(f.currency.as_deref(), Some("EUR"));
         assert_eq!(f.iban.as_deref(), Some("DE89370400440532013000"));
         assert_eq!(f.due_date.as_deref(), Some("2026-12-15"));
+    }
+
+    #[test]
+    fn parses_cii_invoice_with_seller_buyer_and_tax_basis() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
+          xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"
+          xmlns:udt="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100">
+          <rsm:ExchangedDocumentContext><ram:BusinessProcessSpecifiedDocumentContextParameter>
+            <ram:ID>urn:fdc:pep-pol.eu:2017:poacc:billing:01:1.0</ram:ID>
+          </ram:BusinessProcessSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>
+          <rsm:ExchangedDocument><ram:ID>53632701</ram:ID><ram:TypeCode>380</ram:TypeCode>
+            <ram:IssueDateTime><udt:DateTimeString format="102">20261201</udt:DateTimeString></ram:IssueDateTime>
+          </rsm:ExchangedDocument>
+          <rsm:SupplyChainTradeTransaction>
+            <ram:ApplicableHeaderTradeAgreement>
+              <ram:SellerTradeParty><ram:Name>Example Parts GmbH</ram:Name></ram:SellerTradeParty>
+              <ram:BuyerTradeParty><ram:Name>FördeRacer HAW Kiel</ram:Name></ram:BuyerTradeParty>
+            </ram:ApplicableHeaderTradeAgreement>
+            <ram:ApplicableHeaderTradeSettlement>
+              <ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>
+              <ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+                <ram:TaxBasisTotalAmount>200.00</ram:TaxBasisTotalAmount>
+                <ram:TaxTotalAmount currencyID="EUR">38.00</ram:TaxTotalAmount>
+                <ram:GrandTotalAmount>238.00</ram:GrandTotalAmount>
+              </ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+            </ram:ApplicableHeaderTradeSettlement>
+          </rsm:SupplyChainTradeTransaction>
+        </rsm:CrossIndustryInvoice>"#;
+        let (f, _) = parse_attachment("xrechnung.xml", "application/xml", xml.as_bytes(), "", "");
+        assert!(f.structured);
+        assert_eq!(f.kind, DocumentKind::Invoice);
+        assert_eq!(f.invoice_number.as_deref(), Some("53632701"));
+        assert_eq!(f.vendor.as_deref(), Some("Example Parts GmbH"));
+        assert_eq!(f.recipient.as_deref(), Some("FördeRacer HAW Kiel"));
+        assert_eq!(f.net_cents, Some(20000));
+        assert_eq!(f.vat_cents, Some(3800));
+        assert_eq!(f.gross_cents, Some(23800));
+        assert_eq!(f.issue_date.as_deref(), Some("2026-12-01"));
+        assert_eq!(parse_cents("-12.50"), Some(-1250));
     }
 
     #[test]
