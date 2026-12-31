@@ -135,7 +135,7 @@ impl AppState {
                 }
                 Arc::new(
                     McpClientManager::open(
-                        std::env::temp_dir().join("fr-universal-app-mcp-servers-fallback.json"),
+                        std::env::temp_dir().join("fr-unisono-mcp-servers-fallback.json"),
                         mcp_token_store.clone(),
                         http_client.clone(),
                     )
@@ -145,7 +145,7 @@ impl AppState {
         };
 
         let workflow_db = WorkflowStore::default_db_path()
-            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-workflows.sqlite"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-workflows.sqlite"));
         let workflow_store = match WorkflowStore::open(&workflow_db) {
             Ok(store) => store,
             Err(err) => {
@@ -155,12 +155,12 @@ impl AppState {
                         code: "workflow_db_load_error".into(),
                         title: "Workflow database couldn't be opened".into(),
                         message: "We started with a temporary workflow store without overwriting your existing database file.".into(),
-                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Unisono.".into()),
                         technical_details: Some(format!("{err} (path: {})", workflow_db.display())),
                     });
                 }
                 WorkflowStore::open(
-                    std::env::temp_dir().join("fr-universal-app-workflows-fallback.sqlite"),
+                    std::env::temp_dir().join("fr-unisono-workflows-fallback.sqlite"),
                 )
                 .expect("fallback workflow store")
             }
@@ -173,7 +173,7 @@ impl AppState {
         register_automation_tools(&mcp_registry, workflow_runner.clone(), storage.clone());
 
         let docs_db = DocsStore::default_db_path()
-            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-docs.sqlite"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-docs.sqlite"));
         let docs_store = match DocsStore::open(&docs_db) {
             Ok(store) => Some(Arc::new(store)),
             Err(err) => {
@@ -183,11 +183,11 @@ impl AppState {
                         code: "docs_db_load_error".into(),
                         title: "Docs workspace database couldn't be opened".into(),
                         message: "We started with a temporary Docs store without overwriting your existing database file.".into(),
-                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Unisono.".into()),
                         technical_details: Some(format!("{err} (path: {})", docs_db.display())),
                     });
                 }
-                DocsStore::open(std::env::temp_dir().join("fr-universal-app-docs-fallback.sqlite"))
+                DocsStore::open(std::env::temp_dir().join("fr-unisono-docs-fallback.sqlite"))
                     .or_else(|fallback_err| {
                         tracing::warn!(
                             "Falling back to in-memory Docs store after temp failure: {fallback_err}"
@@ -200,7 +200,7 @@ impl AppState {
         };
 
         let finance_db = FinanceLedger::default_db_path()
-            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-finance.sqlite"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-finance.sqlite"));
         let finance_ledger = Arc::new(match FinanceLedger::open(&finance_db) {
             Ok(ledger) => ledger,
             Err(err) => {
@@ -210,14 +210,12 @@ impl AppState {
                         code: "finance_db_load_error".into(),
                         title: "Finance ledger couldn't be opened".into(),
                         message: "We started with a temporary Finance ledger without overwriting your existing database file.".into(),
-                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Unisono.".into()),
                         technical_details: Some(format!("{err} (path: {})", finance_db.display())),
                     });
                 }
-                FinanceLedger::open(
-                    std::env::temp_dir().join("fr-universal-app-finance-fallback.sqlite"),
-                )
-                .expect("fallback finance ledger")
+                FinanceLedger::open(std::env::temp_dir().join("fr-unisono-finance-fallback.sqlite"))
+                    .expect("fallback finance ledger")
             }
         });
         let creds_for_finance = active_credentials.clone();
@@ -233,7 +231,7 @@ impl AppState {
         );
 
         let talk_db = TalkCacheStore::default_db_path()
-            .unwrap_or_else(|_| std::env::temp_dir().join("fr-universal-app-talk.sqlite"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-talk.sqlite"));
         let talk_cache = Arc::new(match TalkCacheStore::open(&talk_db) {
             Ok(store) => store,
             Err(err) => {
@@ -243,14 +241,12 @@ impl AppState {
                         code: "talk_db_load_error".into(),
                         title: "Talk chat cache couldn't be opened".into(),
                         message: "We started with a temporary chat cache without overwriting your existing database file.".into(),
-                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Universal App.".into()),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Unisono.".into()),
                         technical_details: Some(format!("{err} (path: {})", talk_db.display())),
                     });
                 }
-                TalkCacheStore::open(
-                    std::env::temp_dir().join("fr-universal-app-talk-fallback.sqlite"),
-                )
-                .expect("fallback Talk cache")
+                TalkCacheStore::open(std::env::temp_dir().join("fr-unisono-talk-fallback.sqlite"))
+                    .expect("fallback Talk cache")
             }
         });
         let creds_for_talk = active_credentials.clone();
@@ -261,7 +257,7 @@ impl AppState {
         );
 
         let slicer_presets = Arc::new(SlicerPresetStore::default_location().unwrap_or_else(|_| {
-            SlicerPresetStore::from_dir(std::env::temp_dir().join("fr-universal-app-slicer"))
+            SlicerPresetStore::from_dir(std::env::temp_dir().join("fr-unisono-slicer"))
         }));
         let slicer_jobs = Arc::new(SliceJobManager::new());
         let config_store_for_slicer = config_store.clone();

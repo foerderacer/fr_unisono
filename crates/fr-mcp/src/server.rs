@@ -282,7 +282,7 @@ fn unauthorized_response() -> Response {
         .into_response();
     resp.headers_mut().insert(
         header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Bearer realm=\"fr-universal-app-mcp\""),
+        HeaderValue::from_static("Bearer realm=\"fr-unisono-mcp\""),
     );
     with_security_headers(resp)
 }
@@ -322,7 +322,7 @@ async fn handle_mcp_post(
                         "resources": { "subscribe": false, "listChanged": false }
                     },
                     "serverInfo": {
-                        "name": "fr-universal-app",
+                        "name": "fr-unisono",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),

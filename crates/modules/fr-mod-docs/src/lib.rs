@@ -165,10 +165,9 @@ pub struct DocsStore {
 impl DocsStore {
     /// Resolves the default cross-platform SQLite file path for Docs state.
     pub fn default_db_path() -> Result<PathBuf> {
-        let proj_dirs =
-            ProjectDirs::from("de", "foerderacer", "FRUniversalApp").ok_or_else(|| {
-                FrError::InvalidConfig("unable to resolve OS data directory for Docs".into())
-            })?;
+        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUnisono").ok_or_else(|| {
+            FrError::InvalidConfig("unable to resolve OS data directory for Docs".into())
+        })?;
         Ok(proj_dirs.data_local_dir().join("docs.sqlite"))
     }
 
@@ -1771,7 +1770,7 @@ pub fn sanitize_export_body_html(raw_html: &str) -> String {
 }
 
 /// Builds a self-contained, print-ready standalone `.html` document matching
-/// FR Universal App's light/dark design tokens, with server-side `ammonia` HTML
+/// FR Unisono's light/dark design tokens, with server-side `ammonia` HTML
 /// sanitization and strict CSP headers.
 pub fn build_standalone_html(
     title: &str,

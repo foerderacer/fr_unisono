@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering & Workflow Guide
 
-This file defines the architecture rules, development workflow, and quality standards for **FR Universal App** (`foerderacer/fr_universal_app`). Every contributor and AI coding agent working in this repository must follow these conventions.
+This file defines the architecture rules, development workflow, and quality standards for **FR Unisono** (`foerderacer/fr_unisono`). Every contributor and AI coding agent working in this repository must follow these conventions.
 
 ---
 
@@ -52,8 +52,8 @@ This file defines the architecture rules, development workflow, and quality stan
 
 This repository may be **public**. Strictly enforce:
 - **Never commit `.plan/`** (must stay in `.gitignore`).
-- **Never commit secrets, credentials, tokens, signing keys, or private company endpoints.**
-  - Inject any organization-specific default Nextcloud URL via build-time environment variable (`FR_DEFAULT_NEXTCLOUD_URL`) / CI repository variable, while always allowing users to configure/change the server URL in the app UI.
+- **Never commit secrets, credentials, tokens, signing keys, or private internal endpoints.**
+  - The built-in default Nextcloud server URL is `https://dock.foerderacer.de` and can be overridden via build-time environment variable (`FR_DEFAULT_NEXTCLOUD_URL`) / CI repository variable, while always allowing users to configure/change the server URL in the app UI.
 - **Credential Storage:** Persist Nextcloud app passwords and external MCP tokens exclusively in the OS credential store via `keyring` (Windows Credential Manager / macOS Keychain)—never plaintext files.
 - **MCP Server Safety:**
   - Bind strictly to `127.0.0.1` (never `0.0.0.0`).

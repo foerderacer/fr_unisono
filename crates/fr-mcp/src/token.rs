@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use fr_core::{FrError, Result};
 use uuid::Uuid;
 
-const KEYRING_SERVICE: &str = "de.foerderacer.fr-universal-app.mcp";
+const KEYRING_SERVICE: &str = "de.foerderacer.fr-unisono.mcp";
 pub const LOCAL_SERVER_TOKEN_KEY: &str = "local-mcp-server-bearer";
 
 /// Generates a cryptographically random Bearer token (two UUID v4 values = 244 random bits,

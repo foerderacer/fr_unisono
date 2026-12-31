@@ -28,7 +28,7 @@ impl std::fmt::Debug for TalkCacheStore {
 
 impl TalkCacheStore {
     pub fn default_db_path() -> Result<PathBuf> {
-        let proj = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+        let proj = ProjectDirs::from("de", "foerderacer", "FRUnisono")
             .ok_or_else(|| FrError::InvalidConfig("unable to resolve OS data directory".into()))?;
         Ok(proj.data_local_dir().join("talk.sqlite"))
     }

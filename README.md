@@ -1,4 +1,4 @@
-# FR Universal App
+# FR Unisono
 
 Cross-platform desktop workspace (**Windows** & **macOS**) built with **Rust** and **Tauri v2**, designed to connect seamlessly to **Nextcloud** with a modular, upgradable architecture and dual **MCP (Model Context Protocol)** support.
 
@@ -51,9 +51,9 @@ npm install
 npm run tauri -- dev
 ```
 
-Optionally configure a build-time default Nextcloud server URL (see [.env.example](.env.example)):
+First launch defaults to `https://dock.foerderacer.de` (editable in Settings). Optionally override the build-time default Nextcloud server URL (see [.env.example](.env.example)):
 ```bash
-FR_DEFAULT_NEXTCLOUD_URL=https://cloud.example.com npm run tauri -- build
+FR_DEFAULT_NEXTCLOUD_URL=https://dock.foerderacer.de npm run tauri -- build
 ```
 
 ### Verification Commands

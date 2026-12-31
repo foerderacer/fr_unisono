@@ -9,21 +9,24 @@ use tempfile::NamedTempFile;
 
 use crate::error::{FrError, Result};
 
-/// Returns the optional build-time default Nextcloud server URL injected via
-/// `FR_DEFAULT_NEXTCLOUD_URL` (for organization builds), or an empty string if unset.
+/// Built-in default Nextcloud server URL used when `FR_DEFAULT_NEXTCLOUD_URL` is not set at build time.
+pub const FALLBACK_DEFAULT_NEXTCLOUD_URL: &str = "https://dock.foerderacer.de";
+
+/// Returns the default Nextcloud server URL: build-time `FR_DEFAULT_NEXTCLOUD_URL` when set
+/// and non-empty, otherwise [`FALLBACK_DEFAULT_NEXTCLOUD_URL`] (`https://dock.foerderacer.de`).
 pub fn default_nextcloud_url() -> String {
     option_env!("FR_DEFAULT_NEXTCLOUD_URL")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_default()
+        .unwrap_or_else(|| FALLBACK_DEFAULT_NEXTCLOUD_URL.to_owned())
 }
 
 /// Persisted application configuration (never contains secrets or passwords).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
-    /// Base URL of the user's Nextcloud instance (e.g. `https://cloud.example.com`).
+    /// Base URL of the user's Nextcloud instance (e.g. `https://dock.foerderacer.de`).
     pub nextcloud_url: String,
     /// Active Nextcloud username (app password is stored exclusively in the OS keychain).
     #[serde(default)]
@@ -133,10 +136,9 @@ impl ConfigStore {
 
     /// Resolves the default cross-platform config path (Windows AppData / macOS Application Support).
     pub fn default_location() -> Result<Self> {
-        let proj_dirs =
-            ProjectDirs::from("de", "foerderacer", "FRUniversalApp").ok_or_else(|| {
-                FrError::InvalidConfig("unable to resolve OS config directory".into())
-            })?;
+        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUnisono").ok_or_else(|| {
+            FrError::InvalidConfig("unable to resolve OS config directory".into())
+        })?;
         Ok(Self {
             path: proj_dirs.config_dir().join("config.json"),
         })
@@ -144,7 +146,7 @@ impl ConfigStore {
 
     /// Resolves the default cross-platform cache directory (Windows LocalAppData / macOS Caches).
     pub fn default_cache_dir() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+        let proj_dirs = ProjectDirs::from("de", "foerderacer", "FRUnisono")
             .ok_or_else(|| FrError::InvalidConfig("unable to resolve OS cache directory".into()))?;
         Ok(proj_dirs.cache_dir().to_path_buf())
     }
@@ -196,6 +198,15 @@ mod tests {
         let store = ConfigStore::from_path(dir.path().join("config.json"));
         let loaded = store.load().expect("load default");
         assert_eq!(loaded, AppConfig::default());
+        assert_eq!(loaded.nextcloud_url, default_nextcloud_url());
+        if option_env!("FR_DEFAULT_NEXTCLOUD_URL")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert_eq!(loaded.nextcloud_url, FALLBACK_DEFAULT_NEXTCLOUD_URL);
+            assert_eq!(loaded.nextcloud_url, "https://dock.foerderacer.de");
+        }
         assert!(!loaded.mcp_server_enabled);
     }
 

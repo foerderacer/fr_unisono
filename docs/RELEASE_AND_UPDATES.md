@@ -1,6 +1,6 @@
 # Release & Signed Auto-Updates Runbook
 
-This guide covers how **FR Universal App** builds cross-platform releases and delivers cryptographically verified updates via GitHub Releases.
+This guide covers how **FR Unisono** builds cross-platform releases and delivers cryptographically verified updates via GitHub Releases.
 
 ## 1. Installer Format & Platform Support
 
@@ -12,16 +12,16 @@ This guide covers how **FR Universal App** builds cross-platform releases and de
 Generate a Tauri updater signing keypair on a secure machine:
 
 ```bash
-cargo tauri signer generate -w ~/.tauri/fr_universal_app.key
+cargo tauri signer generate -w ~/.tauri/fr_unisono.key
 ```
 
 Configure the GitHub repository settings:
 
 | Setting | Kind | Value |
 |---|---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | Repository **Secret** | Full contents of `~/.tauri/fr_universal_app.key` |
+| `TAURI_SIGNING_PRIVATE_KEY` | Repository **Secret** | Full contents of `~/.tauri/fr_unisono.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Repository **Secret** | Password chosen during generation |
-| `FR_UPDATER_PUBKEY` | Repository **Variable** | Contents of `~/.tauri/fr_universal_app.key.pub` |
+| `FR_UPDATER_PUBKEY` | Repository **Variable** | Contents of `~/.tauri/fr_unisono.key.pub` |
 | `FR_DEFAULT_NEXTCLOUD_URL` | Repository **Variable** | Optional organization default Nextcloud URL |
 
 > **Important:** Back up the private key offline (e.g. password manager). The public key is compiled into installed apps; losing the private key prevents existing installations from verifying future updates.

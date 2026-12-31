@@ -110,7 +110,7 @@ jobs:
         with:
           projectPath: apps/desktop/src-tauri
           tagName: v__VERSION__
-          releaseName: "FR Universal App v__VERSION__"
+          releaseName: "FR Unisono v__VERSION__"
           releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS universal (.dmg) release."
           releaseDraft: true
           prerelease: false
