@@ -1,0 +1,82 @@
+name: Report a Bug
+description: Report something that broke or behaved unexpectedly in FR Unisono.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Fill in what you can below — you can also drag and drop screenshots directly into any text box.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what went wrong in your own words.
+      placeholder: "Example: When I clicked Export in Docs, nothing happened..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we trigger this problem?
+      placeholder: |
+        1. Open...
+        2. Click...
+        3. See error...
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+      placeholder: "Example: The file should have been saved to my folder."
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: App Area
+      description: Which part of the app were you using?
+      options:
+        - Files
+        - Docs
+        - Finance
+        - 3D Printing
+        - Chat
+        - Automations
+        - MCP / AI
+        - Settings
+        - Other
+    validations:
+      required: false
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      description: Pre-filled automatically when opened from FR Unisono.
+      placeholder: v0.1.0
+    validations:
+      required: false
+
+  - type: input
+    id: platform
+    attributes:
+      label: Operating System / Platform
+      description: Pre-filled automatically when opened from FR Unisono.
+      placeholder: windows / macos
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or extra details
+      description: Paste screenshots, error messages, or any other helpful context.
+    validations:
+      required: false

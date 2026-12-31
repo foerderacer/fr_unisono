@@ -1,0 +1,62 @@
+name: Request a Feature
+description: Suggest a new capability or improvement for FR Unisono.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your idea! Tell us what you're trying to do and how we can make the app better.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or workflow would this help with?
+      description: Describe the task you're trying to accomplish or what feels slow/missing today.
+      placeholder: "Example: Every week I have to manually..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: Describe your ideal solution or improvement.
+      placeholder: "Example: Add a button that automatically..."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: App Area
+      description: Which part of the app does this relate to?
+      options:
+        - Files
+        - Docs
+        - Finance
+        - 3D Printing
+        - Chat
+        - Automations
+        - MCP / AI
+        - Settings
+        - Other
+    validations:
+      required: false
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      description: Pre-filled automatically when opened from FR Unisono.
+      placeholder: v0.1.0
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Examples, mockups, or extra context
+      description: Optional screenshots, links, or notes.
+    validations:
+      required: false
