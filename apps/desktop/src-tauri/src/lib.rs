@@ -66,7 +66,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::list_finance_entries,
         commands::finance_mail,
         commands::finance_attachment_preview,
-        commands::finance_attachment_path,
+        commands::finance_open_original,
         commands::upsert_finance_entry,
         commands::delete_finance_entry,
         commands::get_finance_summary,
@@ -168,6 +168,9 @@ pub fn run() {
         .manage(app_state)
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            if let Err(err) = fr_mod_finance::FinanceLedger::migrate_legacy_data() {
+                tracing::error!("Could not migrate previous Finance data: {err}");
+            }
             builder.mount_events(app);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

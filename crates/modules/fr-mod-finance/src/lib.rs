@@ -178,26 +178,39 @@ impl FinanceLedger {
         Ok(proj.data_local_dir().join("finance.sqlite"))
     }
 
+    /// One-time startup migration from FR Universal App development builds,
+    /// using SQLite's backup API for a consistent snapshot.
+    pub fn migrate_legacy_data() -> Result<()> {
+        let canonical = Self::default_db_path()?;
+        if canonical.exists() {
+            return Ok(());
+        }
+        let Some(legacy) = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+            .map(|p| p.data_local_dir().join("finance.sqlite"))
+            .filter(|p| p.exists())
+        else {
+            return Ok(());
+        };
+        let src = Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_err)?;
+        if let Some(parent) = canonical.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut dst = Connection::open(&canonical).map_err(sqlite_err)?;
+        rusqlite::backup::Backup::new(&src, &mut dst)
+            .and_then(|backup| {
+                backup.run_to_completion(100, std::time::Duration::from_millis(10), None)
+            })
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self> {
         let path = db_path.into();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
-        }
-        // One-time upgrade from FR Universal App development builds.
-        if !path.exists()
-            && let Some(legacy) = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
-                .map(|p| p.data_local_dir().join("finance.sqlite"))
-            && legacy.exists()
-        {
-            let _ = std::fs::copy(&legacy, &path);
-            for suffix in ["-wal", "-shm"] {
-                let from = legacy.with_extension(format!("sqlite{suffix}"));
-                if from.exists() {
-                    let _ = std::fs::copy(from, path.with_extension(format!("sqlite{suffix}")));
-                }
-            }
         }
         let conn = Connection::open(&path).map_err(sqlite_err)?;
         conn.execute_batch(
@@ -216,6 +229,7 @@ impl FinanceLedger {
                 entry_date TEXT NOT NULL,
                 status TEXT NOT NULL,
                 cloud_file_path TEXT,
+                invoice_identity TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -225,6 +239,20 @@ impl FinanceLedger {
         )
         .map_err(sqlite_err)?;
         mail::initialize(&conn)?;
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(finance_entries)")
+            .map_err(sqlite_err)?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_err)?;
+        if !cols.iter().any(|c| c == "invoice_identity") {
+            conn.execute(
+                "ALTER TABLE finance_entries ADD COLUMN invoice_identity TEXT",
+                [],
+            )
+            .map_err(sqlite_err)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             mail_scan: Arc::default(),
@@ -291,7 +319,7 @@ impl FinanceLedger {
         &self,
         account_scope: &str,
         req: UpsertFinanceEntryRequest,
-        candidate: Option<&str>,
+        candidate: Option<(&str, bool)>,
     ) -> Result<FinanceEntry> {
         let vendor = req.vendor.trim().to_owned();
         if vendor.is_empty() || vendor.chars().count() > MAX_VENDOR_LEN {
@@ -349,21 +377,22 @@ impl FinanceLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = conn.transaction().map_err(sqlite_err)?;
-        if let Some(candidate) = candidate {
-            // Re-check duplicates inside the insert transaction so two workers
-            // cannot add the same supplier + invoice number concurrently.
-            if let Some(number) = description
-                .split("Invoice ")
-                .nth(1)
-                .and_then(|s| s.split(" · ").next())
-                && number.len() >= 2
-            {
+        let invoice_number = description
+            .split("Invoice ")
+            .nth(1)
+            .and_then(|s| s.split(" · ").next())
+            .filter(|s| s.len() >= 2);
+        let invoice_identity =
+            invoice_number.map(|number| format!("{}\0{number}", mail::normalize_key(&vendor)));
+        if let Some((candidate, auto)) = candidate {
+            // Re-check normalized identity inside the insert transaction so two
+            // workers cannot add the same supplier + invoice number concurrently.
+            if let Some(identity) = &invoice_identity {
                 let existing: i64 = transaction
                     .query_row(
                         "SELECT count(*) FROM finance_entries
-                         WHERE account_scope=?1 AND kind='invoice' AND vendor=?2
-                           AND description LIKE ?3",
-                        params![account_scope, vendor, format!("Invoice {number} ·%")],
+                         WHERE account_scope=?1 AND kind='invoice' AND invoice_identity=?2",
+                        params![account_scope, identity],
                         |r| r.get(0),
                     )
                     .map_err(sqlite_err)?;
@@ -373,14 +402,15 @@ impl FinanceLedger {
                     ));
                 }
             }
-            mail::resolve(&transaction, account_scope, candidate, &id)?;
+            let decision = if auto { "auto" } else { "entry" };
+            mail::resolve(&transaction, account_scope, candidate, decision)?;
         }
         let created_raw: Option<String> = transaction
             .query_row(
                 "INSERT INTO finance_entries
                  (id, account_scope, kind, vendor, description, category, amount_cents, currency,
-                  entry_date, status, cloud_file_path, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                  entry_date, status, cloud_file_path, invoice_identity, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                    kind = excluded.kind,
                    vendor = excluded.vendor,
@@ -406,6 +436,7 @@ impl FinanceLedger {
                     entry_date,
                     req.status.as_db(),
                     cloud_file_path.as_ref().map(CloudPath::as_str),
+                    invoice_identity,
                     now.to_rfc3339(),
                     now.to_rfc3339(),
                 ],

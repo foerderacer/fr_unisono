@@ -189,7 +189,10 @@ pub(super) fn parse_attachment(
 /// Prefer Poppler's `pdftotext` when installed; fall back to the bundled Rust
 /// extractor everywhere else. Reads from stdin so no temporary file is needed.
 fn pdf_text(bytes: &[u8]) -> Option<String> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
     let mut child = Command::new("pdftotext")
         .args(["-layout", "-enc", "UTF-8", "-", "-"])
         .stdin(Stdio::piped())
@@ -197,37 +200,51 @@ fn pdf_text(bytes: &[u8]) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    use std::io::{Read, Write};
-    use std::time::{Duration, Instant};
     let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
     let data = bytes.to_vec();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&data);
     });
+    let child = Arc::new(Mutex::new(child));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let watchdog_child = child.clone();
+    let watchdog_done = done.clone();
+    let watchdog = std::thread::spawn(move || {
+        let (lock, cvar) = &*watchdog_done;
+        let finished = cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(15), |d| !*d)
+            .unwrap();
+        if !*finished.0
+            && let Ok(mut guard) = watchdog_child.lock()
+        {
+            let _ = guard.kill();
+        }
+    });
     let mut out = Vec::new();
-    let started = Instant::now();
-    let deadline = Duration::from_secs(15);
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = [0u8; 8192];
-        while started.elapsed() < deadline {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len() + n > 4 * 1024 * 1024 {
-                        break;
-                    }
-                    out.extend_from_slice(&buf[..n]);
+    let mut buf = [0u8; 8192];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > 4 * 1024 * 1024 {
+                    break;
                 }
-                Err(_) => break,
+                out.extend_from_slice(&buf[..n]);
             }
+            Err(_) => break,
         }
     }
-    if started.elapsed() >= deadline {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
+    drop(stdout);
+    let status = child.lock().unwrap().wait().ok();
     let _ = writer.join();
-    if status.success() {
+    {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap() = true;
+        cvar.notify_one();
+    }
+    let _ = watchdog.join();
+    if status.is_some_and(|s| s.success()) {
         String::from_utf8(out).ok()
     } else {
         None
@@ -451,13 +468,7 @@ fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
     let mut f = InvoiceFields {
         invoice_number: find_invoice_number(text),
         vendor: find_vendor(text),
-        recipient: if text.to_lowercase().contains("förderacer")
-            || text.to_lowercase().contains("foerderacer")
-        {
-            Some("FördeRacer".into())
-        } else {
-            None
-        },
+        recipient: find_recipient(text),
         issue_date: find_date(text, &["rechnungsdatum", "datum", "invoice date", "issued"]),
         due_date: find_date(
             text,
@@ -521,6 +532,33 @@ pub(super) fn clean_vendor(sender: &str) -> String {
         display
     };
     source.chars().take(120).collect()
+}
+
+/// Require FördeRacer to appear in an explicit billing-party context, not just
+/// anywhere in a reference or explanatory sentence.
+fn find_recipient(text: &str) -> Option<String> {
+    const LABELS: &[&str] = &[
+        "rechnungsadresse",
+        "rechnungsempfänger",
+        "rechnung an",
+        "bill to",
+        "billed to",
+        "invoice to",
+        "kundenadresse",
+        "kunde",
+        "empfänger",
+        "recipient",
+        "customer",
+    ];
+    for line in text.lines().take(500) {
+        let lower = line.to_lowercase();
+        if LABELS.iter().any(|label| lower.contains(label))
+            && (lower.contains("förderacer") || lower.contains("foerderacer"))
+        {
+            return Some("FördeRacer".into());
+        }
+    }
+    None
 }
 
 fn find_vendor(text: &str) -> Option<String> {
@@ -639,8 +677,10 @@ fn normalize_date(raw: &str) -> Option<String> {
 }
 
 fn find_iban(text: &str) -> Option<String> {
-    let re = regex::Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").ok()?;
-    re.find(text).map(|m| m.as_str().to_owned())
+    let re =
+        regex::Regex::new(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b").ok()?;
+    re.find(text)
+        .map(|m| m.as_str().chars().filter(|c| !c.is_whitespace()).collect())
 }
 
 fn looks_like_iban(s: &str) -> bool {
@@ -673,7 +713,7 @@ fn find_amount_filtered(
     exclude: &[&str],
 ) -> (Option<i64>, Option<String>) {
     let re = regex::Regex::new(
-        r"([A-Z]{3}\s*)?([0-9][0-9\s.,]*[0-9]|[0-9])\s*(€|\$|£|EUR|USD|GBP|CHF)?",
+        r"(-?[A-Z]{3}\s*)?(-?[0-9][0-9\s.,]*[0-9]|[0-9])\s*(€|\$|£|EUR|USD|GBP|CHF)?",
     )
     .ok()
     .unwrap();
@@ -689,7 +729,13 @@ fn find_amount_filtered(
             if let Some(cents) = parse_cents(raw) {
                 let currency = cap
                     .get(1)
-                    .map(|m| m.as_str().trim().to_ascii_uppercase())
+                    .map(|m| {
+                        m.as_str()
+                            .trim()
+                            .trim_start_matches('-')
+                            .trim()
+                            .to_ascii_uppercase()
+                    })
                     .or_else(|| cap.get(3).map(|m| currency_from_symbol(m.as_str())))
                     .or_else(|| find_currency(line));
                 return (Some(cents), currency);
@@ -815,6 +861,32 @@ mod tests {
         assert_eq!(f.gross_cents, Some(23800));
         assert_eq!(f.issue_date.as_deref(), Some("2026-12-01"));
         assert_eq!(parse_cents("-12.50"), Some(-1250));
+    }
+
+    #[test]
+    fn billing_reference_alone_is_not_a_recipient_and_signed_totals_stay_negative() {
+        let text = "Bezug: Rechnung für FördeRacer vom 01.12.2026\nGesamtbetrag: -119.00 EUR\nNettobetrag: -100.00 EUR\nUmsatzsteuer: -19.00 EUR";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            text.as_bytes(),
+            "",
+            "sales@example.org",
+        );
+        assert_eq!(f.recipient, None);
+        assert_eq!(f.gross_cents, Some(-11900));
+        assert_eq!(f.net_cents, Some(-10000));
+        assert_eq!(f.vat_cents, Some(-1900));
+
+        let billed = "Rechnungsadresse: FördeRacer HAW Kiel\nGesamtbetrag: 119.00 EUR";
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            billed.as_bytes(),
+            "",
+            "sales@example.org",
+        );
+        assert_eq!(f.recipient.as_deref(), Some("FördeRacer"));
     }
 
     #[test]

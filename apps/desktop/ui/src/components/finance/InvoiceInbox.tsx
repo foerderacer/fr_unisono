@@ -1,11 +1,10 @@
 import { isTauri } from "@tauri-apps/api/core";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { CheckCircle2, Inbox, Loader2, Sparkles, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { InvoiceCandidate, InvoiceLabel, MailAction, MailReview_Serialize } from "../../bindings/tauri";
-import { financeAttachmentPath, financeAttachmentPreview, financeMail, formatCurrencyCents } from "../../lib/financeClient";
+import { financeAttachmentPreview, financeOpenOriginal, financeMail, formatCurrencyCents } from "../../lib/financeClient";
 import { toUserFacingError } from "../../lib/workspaceClient";
 import { Modal } from "../ui/Modal";
 import { IconButton } from "../ui/Tooltip";
@@ -47,6 +46,7 @@ export function InvoiceInbox({ editing, onReview }: {
       if (old) URL.revokeObjectURL(old.url);
       return null;
     });
+    setPreviewBusy(false);
     setOpen(false);
   }, []);
 
@@ -311,8 +311,7 @@ export function InvoiceInbox({ editing, onReview }: {
                           <button
                             className={button}
                             disabled={busy}
-                            onClick={() => void financeAttachmentPath(item.id)
-                            .then((path) => openPath(path))
+                            onClick={() => void financeOpenOriginal(item.id)
                             .catch(() => setError("Couldn't open the original attachment."))}
                           >
                             Open original
@@ -330,7 +329,7 @@ export function InvoiceInbox({ editing, onReview }: {
                           <button className={button} disabled={busy} onClick={() => void update({ label: { id: item.id, label: "invoice" } })}>Mark as invoice</button>
                         )}
                         {item.label !== "other" && <button className={primary} disabled={busy} onClick={() => {
-                          setOpen(false);
+                          close();
                           onReview(item);
                         }}>Review invoice</button>}
                       </div>

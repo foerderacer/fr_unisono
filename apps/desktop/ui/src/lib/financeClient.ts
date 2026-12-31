@@ -47,10 +47,10 @@ export async function financeAttachmentPreview(candidateId: string): Promise<str
   return commands.financeAttachmentPreview(candidateId);
 }
 
-/** Resolves the cached original path for the active account's candidate. */
-export async function financeAttachmentPath(candidateId: string): Promise<string> {
+/** Opens the validated cached original in the system viewer. */
+export async function financeOpenOriginal(candidateId: string): Promise<void> {
   if (!isTauri()) requireDesktop("Opening invoice attachments");
-  return commands.financeAttachmentPath(candidateId);
+  await commands.financeOpenOriginal(candidateId);
 }
 
 export async function deleteFinanceEntry(entryId: string): Promise<void> {

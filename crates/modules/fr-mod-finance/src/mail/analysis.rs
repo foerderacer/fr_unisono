@@ -47,7 +47,7 @@ impl FinanceLedger {
         let Some((login, jev_key)) = self.login_for(scope)? else {
             return Ok(0);
         };
-        let staged = self.staged_candidates(scope, limit)?;
+        let staged = self.staged_candidates(scope, &login.key(scope), limit)?;
         let mut promoted = 0;
         for item in staged {
             if self.recall_one(scope, &login, &jev_key, item) {
@@ -78,7 +78,7 @@ impl FinanceLedger {
         Ok(Some((login, jev_api_key(scope)?)))
     }
 
-    fn staged_candidates(&self, scope: &str, limit: usize) -> Result<Vec<Staged>> {
+    fn staged_candidates(&self, scope: &str, mailbox: &str, limit: usize) -> Result<Vec<Staged>> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = db
             .prepare(
@@ -92,7 +92,7 @@ impl FinanceLedger {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![scope, limit as i64], |r| {
+            .query_map(params![scope, mailbox, limit as i64], |r| {
                 Ok(Staged {
                     id: r.get(0)?,
                     mailbox: r.get(1)?,
@@ -152,7 +152,7 @@ impl FinanceLedger {
                         "Invoice wording found inside attachment"
                     };
                     let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db.execute(
+                    let inserted = db.execute(
                     "INSERT INTO finance_candidates
                     (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -170,7 +170,11 @@ impl FinanceLedger {
                         item.attachments_json,
                     ],
                 );
-                    promoted = true;
+                    if inserted.is_err() {
+                        retry_later = true;
+                    } else {
+                        promoted = true;
+                    }
                 }
             } else {
                 retry_later = true;
@@ -199,13 +203,13 @@ impl FinanceLedger {
         let Some((login, jev_key)) = self.login_for(scope)? else {
             return Ok(Vec::new());
         };
-        let pending = self.pending_candidates(scope, limit)?;
+        let pending = self.pending_candidates(scope, &login.key(scope), limit)?;
         let cache_dir = attachment_cache_dir()?;
         let mut added = Vec::new();
         for item in pending {
             let history = {
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                history(&db, scope)
+                history(&db, scope, &login.key(scope))
             };
             if let Some(entry_id) =
                 self.analyze_one(scope, &login, &jev_key, &history, &cache_dir, item)
@@ -227,7 +231,7 @@ impl FinanceLedger {
         .map_err(sqlite_err)
     }
 
-    fn pending_candidates(&self, scope: &str, limit: usize) -> Result<Vec<Pending>> {
+    fn pending_candidates(&self, scope: &str, mailbox: &str, limit: usize) -> Result<Vec<Pending>> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = db
             .prepare(
@@ -240,7 +244,7 @@ impl FinanceLedger {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![scope, limit as i64], |r| {
+            .query_map(params![scope, mailbox, limit as i64], |r| {
                 Ok(Pending {
                     id: r.get(0)?,
                     message_id: r.get(1)?,
@@ -443,7 +447,7 @@ impl FinanceLedger {
 
         if assessment.auto_add {
             let req = pending_entry_request(&item, &analysis.fields);
-            match self.save_entry(scope, req, Some(&item.id)) {
+            match self.save_entry(scope, req, Some((&item.id, true))) {
                 Ok(entry) => {
                     let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = db.execute(
@@ -623,7 +627,7 @@ fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBu
     Ok(path)
 }
 
-fn history(db: &Connection, scope: &str) -> decision::History {
+fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
     let mut history = decision::History::default();
     let mut stmt = db
         .prepare(
@@ -709,8 +713,8 @@ fn history(db: &Connection, scope: &str) -> decision::History {
         }
     }
     if let Ok(mut stmt) = db.prepare(
-        "SELECT fingerprint FROM finance_candidates WHERE scope=?1 AND fingerprint IS NOT NULL",
-    ) && let Ok(rows) = stmt.query_map([scope], |r| r.get::<_, String>(0))
+        "SELECT fingerprint FROM finance_candidates WHERE scope=?1 AND mailbox=?2 AND fingerprint IS NOT NULL",
+    ) && let Ok(rows) = stmt.query_map(params![scope, mailbox], |r| r.get::<_, String>(0))
     {
         for fp in rows.flatten() {
             history.fingerprints.insert(fp);

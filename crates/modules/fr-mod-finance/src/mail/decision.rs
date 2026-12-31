@@ -33,7 +33,7 @@ pub(super) fn invoice_key(vendor: Option<&str>, number: Option<&str>) -> Option<
     Some(format!("{vendor}\0{number}"))
 }
 
-pub(super) fn normalize_key(value: &str) -> String {
+pub(crate) fn normalize_key(value: &str) -> String {
     value
         .to_lowercase()
         .chars()
@@ -221,6 +221,13 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
                 0
             ),
         }
+    } else if history.vendor_ibans.contains_key(&vendor_key) {
+        add!(
+            "Bank account",
+            CheckStatus::Warning,
+            "Supplier has a verified IBAN, but none could be read from this document.",
+            0,
+        );
     }
     if let Some(key) = invoice_key(fields.vendor.as_deref(), fields.invoice_number.as_deref())
         && (history.invoice_keys.contains(&key)

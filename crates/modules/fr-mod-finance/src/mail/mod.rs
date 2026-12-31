@@ -5,6 +5,7 @@ mod document;
 mod exchange;
 mod jev;
 mod review;
+pub(super) use decision::normalize_key;
 pub use document::InvoiceFields;
 pub use review::{CheckStatus, InvoiceCandidate, InvoiceCheck, InvoiceLabel};
 #[cfg(test)]
@@ -79,6 +80,7 @@ pub(super) struct Message {
     pub received: String,
     pub attachments: Vec<Attachment>,
     pub body: String,
+    pub too_large: bool,
 }
 
 fn invoice_term(text: &str) -> bool {
@@ -106,6 +108,9 @@ fn invoice_term(text: &str) -> bool {
 
 impl Message {
     fn reason(&self) -> Option<String> {
+        if self.too_large {
+            return Some("Oversized message ? open in webmail".into());
+        }
         if let Some(name) = self
             .attachments
             .iter()
@@ -243,7 +248,9 @@ pub(super) fn resolve(conn: &Connection, scope: &str, id: &str, decision: &str) 
             "This message has already been reviewed or is unavailable.",
         ));
     }
-    if decision != "dismissed" {
+    if decision == "entry" {
+        // Only explicit human acceptance establishes supplier/IBAN trust;
+        // automatic additions must never bootstrap their own trust history.
         // The caller's ledger transaction rolls this example back if saving fails.
         conn.execute(
             "INSERT INTO finance_mail_labels(candidate,invoice) VALUES (?1,1)
@@ -266,22 +273,33 @@ fn jev_credential(scope: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(JEV_SERVICE, &account).map_err(|_| invalid(KEY_ERROR))
 }
 
-/// Jev opt-in and credentials are scoped to the signed-in account; falls back
-/// once to legacy/global entries for upgrades and migrates them into scope.
+/// Jev opt-in and credentials are strictly scoped to the signed-in account.
 fn jev_api_key(scope: &str) -> Result<Option<String>> {
-    let scoped = jev_credential(scope)?;
-    if let Ok(key) = scoped.get_password() {
-        return Ok(Some(key));
+    match jev_credential(scope)?.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(invalid(KEY_ERROR)),
     }
-    for (service, account) in [(JEV_SERVICE, JEV_KEY_ID), (LEGACY_JEV_SERVICE, JEV_KEY_ID)] {
-        if let Ok(entry) = keyring::Entry::new(service, account)
+}
+
+/// One-time migration on mailbox connect: move any old global Jev key into the
+/// active account scope and delete the global copy so removal stays removed.
+fn migrate_legacy_jev_key(scope: &str) {
+    let Ok(scoped) = jev_credential(scope) else {
+        return;
+    };
+    if scoped.get_password().is_ok() {
+        return;
+    }
+    for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
+        if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID)
             && let Ok(key) = entry.get_password()
         {
             let _ = scoped.set_password(&key);
-            return Ok(Some(key));
+            let _ = entry.delete_credential();
+            return;
         }
     }
-    Ok(None)
 }
 
 impl MailLogin {
@@ -361,7 +379,7 @@ impl FinanceLedger {
         if input.id.is_some() || input.kind != FinanceEntryKind::Invoice {
             return Err(invalid("Review the message as a new invoice."));
         }
-        self.save_entry(scope, input, Some(candidate))
+        self.save_entry(scope, input, Some((candidate, false)))
     }
 
     pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {
@@ -384,10 +402,17 @@ impl FinanceLedger {
                     .set_password(&api_key)
                     .map_err(|_| invalid(KEY_ERROR))
             }
-            MailAction::ClearJevKey => match jev_credential(scope)?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(_) => Err(invalid(KEY_ERROR)),
-            },
+            MailAction::ClearJevKey => {
+                for service in [JEV_SERVICE, LEGACY_JEV_SERVICE] {
+                    if let Ok(entry) = keyring::Entry::new(service, JEV_KEY_ID) {
+                        let _ = entry.delete_credential();
+                    }
+                }
+                match jev_credential(scope)?.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(_) => Err(invalid(KEY_ERROR)),
+                }
+            }
             MailAction::Connect(mut login) => {
                 let _guard = self.mail_scan.try_lock().map_err(|_| invalid(BUSY))?;
                 if self.connection(scope, false)?.is_some() {
@@ -395,6 +420,7 @@ impl FinanceLedger {
                 }
                 login.server = exchange::origin(&login.server).map_err(invalid)?;
                 login.username = login.username.trim().to_owned();
+                migrate_legacy_jev_key(scope);
                 if login.username.is_empty() || login.password.is_empty() {
                     return Err(invalid("Enter the team mailbox login and password."));
                 }

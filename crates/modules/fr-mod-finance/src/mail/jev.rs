@@ -184,7 +184,7 @@ pub(super) fn state_text(
     document_text: &str,
 ) -> String {
     let summary = json!({
-        "email": { "subject": subject, "sender": sender, "message": redact_ibans(&limit(body, 3000)) },
+        "email": { "subject": redact_ibans(subject), "sender": sender, "message": limit(&redact_ibans(body), 3000) },
         "extracted": {
             "documentKind": fields.kind,
             "structured": fields.structured,
@@ -198,7 +198,7 @@ pub(super) fn state_text(
             "issueDate": fields.issue_date,
             "dueDate": fields.due_date,
         },
-        "documentText": redact_ibans(&limit(document_text, 10_000)),
+        "documentText": limit(&redact_ibans(document_text), 10_000),
     });
     summary.to_string()
 }
@@ -209,7 +209,9 @@ fn limit(text: &str, max: usize) -> String {
 
 /// Jev classifies document type and recipient only; strip bank account numbers.
 fn redact_ibans(text: &str) -> String {
-    let Ok(re) = regex::Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b") else {
+    let Ok(re) =
+        regex::Regex::new(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
+    else {
         return text.to_owned();
     };
     re.replace_all(text, "[IBAN]").into_owned()
@@ -244,7 +246,7 @@ mod tests {
             &super::super::document::InvoiceFields::default(),
             "Rechnung",
             "vendor@example.org",
-            "IBAN DE89370400440532013000",
+            "IBAN DE89 3704 0044 0532 0130 00",
             "Zahlung auf DE89370400440532013000",
         );
         assert!(!state.contains("DE89370400440532013000"));

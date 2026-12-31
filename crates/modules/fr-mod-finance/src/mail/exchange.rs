@@ -256,10 +256,26 @@ fn get_item(
                 let mid = group.len() / 2;
                 let mut left = get_item(send, &group[..mid])?;
                 let mut right = get_item(send, &group[mid..])?;
-                left.append(&mut right);
+                messages.append(&mut left);
+                messages.append(&mut right);
                 continue;
             }
-            Err(err) if err == OVERSIZED => continue,
+            Err(err) if err == OVERSIZED => {
+                // Keep a reviewable placeholder instead of silently dropping the message.
+                let id = group[0]
+                    .trim_start_matches("<t:ItemId Id=\"")
+                    .trim_end_matches("\"/>")
+                    .to_owned();
+                messages.push(super::Message {
+                    id,
+                    subject: "Oversized message ? open in webmail".into(),
+                    body: "This message was too large to read automatically. Open it in webmail."
+                        .into(),
+                    too_large: true,
+                    ..Default::default()
+                });
+                continue;
+            }
             Err(err) => return Err(err),
         };
         let repaired;
@@ -321,6 +337,7 @@ fn get_item(
                         })
                     })
                     .collect(),
+                too_large: false,
             });
         }
     }
@@ -382,6 +399,42 @@ mod tests {
             "Exchange requires libcurl with NTLM support"
         );
         Easy::new().http_auth(Auth::new().ntlm(true)).unwrap();
+    }
+
+    #[test]
+    fn oversized_get_item_split_keeps_healthy_messages_and_flags_skipped_one() {
+        let ids = [
+            "<t:ItemId Id=\"m1\"/>".to_string(),
+            "<t:ItemId Id=\"big\"/>".to_string(),
+            "<t:ItemId Id=\"m2\"/>".to_string(),
+            "<t:ItemId Id=\"m3\"/>".to_string(),
+        ];
+        let calls = std::cell::Cell::new(0);
+        let messages = get_item(
+            &mut |_, content| {
+                let call = calls.get();
+                calls.set(call + 1);
+                if call == 0 || content.contains("Id=\"big\"") {
+                    return Err(OVERSIZED);
+                }
+                let mut items = String::new();
+                for id in ["m1", "m2", "m3"] {
+                    if content.contains(&format!("Id=\"{id}\"")) {
+                        items.push_str(&format!(
+                            "<GetItemResponseMessage><ResponseCode>NoError</ResponseCode><Items><Message><ItemId Id=\"{id}\"/><Subject>Invoice {id}</Subject></Message></Items></GetItemResponseMessage>"
+                        ));
+                    }
+                }
+                Ok(format!("<GetItemResponse>{items}</GetItemResponse>"))
+            },
+            &ids,
+        )
+        .unwrap();
+        let subjects: Vec<&str> = messages.iter().map(|m| m.subject.as_str()).collect();
+        assert!(subjects.contains(&"Invoice m1"));
+        assert!(subjects.contains(&"Invoice m2"));
+        assert!(subjects.contains(&"Invoice m3"));
+        assert!(messages.iter().any(|m| m.too_large));
     }
 
     #[test]

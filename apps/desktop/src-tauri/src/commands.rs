@@ -1771,16 +1771,21 @@ pub async fn finance_attachment_preview(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn finance_attachment_path(
+pub async fn finance_open_original(
     state: State<'_, AppState>,
     candidate_id: String,
-) -> Result<String, UserFacingError> {
+) -> Result<(), UserFacingError> {
     let ledger = state.finance_ledger.clone();
     let scope = state.require_active_account_scope()?;
-    tokio::task::spawn_blocking(move || ledger.cached_candidate_path(&scope, &candidate_id))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)
+    let path = tokio::task::spawn_blocking(move || {
+        ledger.read_candidate_attachment(&scope, &candidate_id)?;
+        ledger.cached_candidate_path(&scope, &candidate_id)
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)?;
+    tauri_plugin_opener::open_path(path, Option::<&str>::None)
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))
 }
 
 #[tauri::command]

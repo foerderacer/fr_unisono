@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import {
   ArrowDown,
   ArrowUp,
@@ -252,6 +253,10 @@ export function FinanceView({
 
   useEffect(() => {
     void loadLedger();
+    if (!isTauri()) return;
+    // Auto-verified invoices are written by the background worker; refresh periodically.
+    const timer = window.setInterval(() => void loadLedger(), 10_000);
+    return () => window.clearInterval(timer);
   }, [loadLedger]);
 
   useEffect(() => {
