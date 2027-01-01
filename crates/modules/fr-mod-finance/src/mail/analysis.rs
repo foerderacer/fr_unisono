@@ -41,6 +41,12 @@ struct Staged {
     attachments_json: String,
 }
 
+enum StagedMatch<'a> {
+    Invoice { structured: bool },
+    Unreadable { data: &'a [u8], cache: &'a Path },
+    Unavailable,
+}
+
 impl FinanceLedger {
     /// Content-based recall net: inspect messages that had no invoice wording so
     /// an invoice with neutral filenames/subject/body is never missed.
@@ -52,12 +58,15 @@ impl FinanceLedger {
             return Ok(0);
         };
         let staged = self.staged_candidates(scope, &login.key(scope), limit)?;
+        let cache_dir = attachment_cache_dir()?;
         let mut promoted = 0;
         for item in staged {
             if self.auth_paused(scope)? {
                 break;
             }
-            if self.recall_one(scope, item, |id| exchange::attachment(&login, id)) {
+            if self.recall_one(scope, item, &cache_dir, |id| {
+                exchange::attachment(&login, id)
+            }) {
                 promoted += 1;
             }
         }
@@ -137,7 +146,7 @@ impl FinanceLedger {
             .map_err(sqlite_err)
     }
 
-    fn recall_one<F>(&self, scope: &str, item: Staged, fetch: F) -> bool
+    fn recall_one<F>(&self, scope: &str, item: Staged, cache: &Path, fetch: F) -> bool
     where
         F: Fn(&str) -> std::result::Result<Vec<u8>, &'static str>,
     {
@@ -146,7 +155,26 @@ impl FinanceLedger {
         let mut promoted = false;
         let mut retry_later = false;
         let candidates = supported_attachments(&attachments);
-        for att in candidates.iter() {
+        for att in candidates {
+            // A sibling may still be retrying after this file was reviewed.
+            let existing = self
+                .conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM finance_candidates
+                 WHERE scope=?1 AND mailbox=?2 AND message_id=?3 AND attachment_id=?4)",
+                    params![scope, item.mailbox, item.message_id, att.id],
+                    |r| r.get::<_, bool>(0),
+                );
+            match existing {
+                Ok(true) => continue,
+                Err(_) => {
+                    retry_later = true;
+                    continue;
+                }
+                Ok(false) => (),
+            }
             match fetch(&att.id) {
                 Ok(bytes) => {
                     let (fields, document_text) = document::parse_attachment(
@@ -165,8 +193,20 @@ impl FinanceLedger {
                         scope,
                     ) {
                         Ok(true) => {
-                            if self.promote_staged(scope, &item, &att.id, fields.structured) {
+                            let outcome = if fields.scanned {
+                                StagedMatch::Unreadable {
+                                    data: &bytes,
+                                    cache,
+                                }
+                            } else {
+                                StagedMatch::Invoice {
+                                    structured: fields.structured,
+                                }
+                            };
+                            if self.promote_staged(scope, &item, Some(att), outcome) {
                                 promoted = true;
+                            } else {
+                                retry_later = true;
                             }
                         }
                         Ok(false) => (),
@@ -181,9 +221,14 @@ impl FinanceLedger {
                         retry_later = true;
                         break;
                     }
-                    // A permanently unreadable or oversized first attachment must
-                    // not hide a healthy later invoice; keep inspecting other files.
-                    retry_later = true;
+                    if exchange::retryable(problem) {
+                        retry_later = true;
+                    } else if self.promote_staged(scope, &item, Some(att), StagedMatch::Unavailable)
+                    {
+                        promoted = true;
+                    } else {
+                        retry_later = true;
+                    }
                 }
             }
         }
@@ -210,7 +255,13 @@ impl FinanceLedger {
                 scope,
             ) {
                 Ok(true) => {
-                    promoted = self.promote_staged(scope, &item, "", false);
+                    promoted = self.promote_staged(
+                        scope,
+                        &item,
+                        None,
+                        StagedMatch::Invoice { structured: false },
+                    );
+                    retry_later |= !promoted;
                 }
                 Err(()) => retry_later = true,
                 Ok(false) => (),
@@ -235,32 +286,83 @@ impl FinanceLedger {
         &self,
         scope: &str,
         item: &Staged,
-        attachment_id: &str,
-        structured: bool,
+        attachment: Option<&Attachment>,
+        outcome: StagedMatch<'_>,
     ) -> bool {
-        let reason = if structured {
-            "Structured e-invoice found inside attachment"
+        let id = Uuid::new_v4().to_string();
+        let mut path = None;
+        let mut fingerprint = None;
+        let reason = match outcome {
+            StagedMatch::Invoice { structured: true } => {
+                "Structured e-invoice found inside attachment"
+            }
+            StagedMatch::Invoice { structured: false } => {
+                "Invoice wording found inside attachment or message"
+            }
+            StagedMatch::Unavailable => {
+                "The attachment couldn't be downloaded. Check the original in webmail."
+            }
+            StagedMatch::Unreadable { data, cache } => {
+                fingerprint = Some(format!("{:x}", Sha256::digest(data)));
+                if data.len() <= MAX_CACHE_BYTES
+                    && let Some(file) = attachment
+                {
+                    path = save_original(cache, &id, &file.name, data).ok();
+                }
+                if path.is_some() {
+                    "Finance couldn't read the attachment. Check the original before adding it."
+                } else {
+                    "Finance couldn't read or save the attachment. Check the original in webmail."
+                }
+            }
+        };
+        // Finish exceptions in the same insert, retaining the exact bytes that
+        // failed extraction even if the message subsequently moves or disappears.
+        let exception = !matches!(outcome, StagedMatch::Invoice { .. });
+        let analysis = if exception {
+            let mut fields = document::from_email(&item.body, &item.sender, &item.subject).0;
+            fields.scanned = matches!(outcome, StagedMatch::Unreadable { .. });
+            let Ok(json) = serde_json::to_string(&StoredAnalysis {
+                fields,
+                score: 0,
+                auto_add: false,
+                summary: "Review required".into(),
+                checks: vec![InvoiceCheck {
+                    name: "Attachment".into(),
+                    status: CheckStatus::Warning,
+                    detail: reason.into(),
+                }],
+            }) else {
+                return false;
+            };
+            Some(json)
         } else {
-            "Invoice wording found inside attachment or message"
+            None
         };
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         db.execute(
             "INSERT INTO finance_candidates
-            (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json,
+             analysis_state,analysis_json,attachment_name,attachment_path,fingerprint)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
             ON CONFLICT DO NOTHING",
             params![
-                Uuid::new_v4().to_string(),
+                id,
                 scope,
                 item.mailbox,
                 item.message_id,
-                if attachment_id.is_empty() { None } else { Some(attachment_id) },
+                attachment.map(|a| &a.id),
                 item.sender,
                 item.subject,
                 item.received,
                 reason,
                 item.body.chars().take(4000).collect::<String>(),
                 item.attachments_json,
+                exception.then_some("done"),
+                analysis,
+                attachment.map(|a| &a.name),
+                path.as_ref().map(|p| p.to_string_lossy()),
+                fingerprint,
             ],
         )
         .is_ok()
@@ -447,7 +549,8 @@ impl FinanceLedger {
                     });
                     // Jev resolves ambiguous classifications only; it must never
                     // override a locally recognized credit note, reminder or quote.
-                    if verdict.probability >= 0.7
+                    if !fields.structured
+                        && verdict.probability >= 0.7
                         && matches!(fields.kind, DocumentKind::Invoice | DocumentKind::Other)
                     {
                         jev_override = Some(verdict.kind);
@@ -741,7 +844,8 @@ fn should_promote(
     document_text: &str,
     scope: &str,
 ) -> std::result::Result<bool, ()> {
-    let local_invoice = fields.structured
+    let local_invoice = fields.scanned
+        || fields.structured
         || (fields.kind == DocumentKind::Invoice
             && (fields.invoice_number.is_some() || fields.gross_cents.is_some()));
     if local_invoice {
@@ -924,9 +1028,7 @@ fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanc
         vendor,
         description: description.chars().take(2000).collect(),
         category: "General".into(),
-        amount_cents: fields
-            .due_payable_cents
-            .unwrap_or_else(|| fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)),
+        amount_cents: fields.payable_cents().unwrap_or_default(),
         currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
         entry_date: date,
         status: FinanceEntryStatus::Pending,
@@ -1191,15 +1293,13 @@ Gesamtbetrag: 119.00 EUR";
                 [serde_json::to_string(&attachments).unwrap()],
             )
             .unwrap();
-        let promoted = ledger.recall_one("a", item,
-            |id| {
-                if id == "att-6" {
-                    Ok(invoice.to_vec())
-                } else {
-                    Err("The mailbox response was too large to process. The last completed batch is saved.")
-                }
-            },
-        );
+        let promoted = ledger.recall_one("a", item, dir.path(), |id| {
+            if id == "att-6" {
+                Ok(invoice.to_vec())
+            } else {
+                Err(exchange::NETWORK)
+            }
+        });
         assert!(promoted);
         assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
         let (done, next_try): (i64, Option<i64>) = ledger
@@ -1214,6 +1314,61 @@ Gesamtbetrag: 119.00 EUR";
             .unwrap();
         assert_eq!(done, 0);
         assert!(next_try.is_some());
+    }
+
+    #[test]
+    fn unreadable_and_unavailable_files_surface_once_with_available_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = FinanceLedger::open(":memory:").unwrap();
+        let files = ["scan.pdf", "lost.pdf", "blank.xml"].map(|name| Attachment {
+            id: name.into(),
+            name: name.into(),
+            content_type: String::new(),
+        });
+        {
+            let db = ledger.conn.lock().unwrap();
+            db.execute(
+                "INSERT INTO finance_mail_staging
+                (id,scope,mailbox,message_id,sender,subject,received,attachments_json,done)
+                VALUES ('s','a','box','m','vendor','Documents','2026',?1,1)",
+                [serde_json::to_string(&files).unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "DELETE FROM finance_meta WHERE key='unreadable_attachments_v1'",
+                [],
+            )
+            .unwrap();
+            initialize(&db).unwrap();
+        }
+        let item = ledger
+            .staged_candidates("a", "box", 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let pdf = b"%PDF-1.4\n%%EOF";
+        assert!(ledger.recall_one("a", item, dir.path(), |id| match id {
+            "scan.pdf" => Ok(pdf.to_vec()),
+            "blank.xml" => Ok(Vec::new()),
+            _ => Err("Permanently unavailable"),
+        }));
+        let review = ledger.mail_review("a").unwrap();
+        assert_eq!(review.candidates.len(), 3);
+        for candidate in review.candidates {
+            assert_eq!(candidate.checks[0].status, CheckStatus::Warning);
+            match candidate.attachment_name.as_deref().unwrap() {
+                "scan.pdf" => assert_eq!(
+                    read_in_cache(dir.path(), candidate.attachment_path.as_deref().unwrap())
+                        .unwrap(),
+                    pdf
+                ),
+                "lost.pdf" => assert!(candidate.attachment_path.is_none()),
+                _ => assert!(candidate.fields.unwrap().scanned),
+            }
+        }
+        initialize(&ledger.conn.lock().unwrap()).unwrap();
+        assert!(ledger.staged_candidates("a", "box", 1).unwrap().is_empty());
+        assert!(ledger.pending_candidates("a", "box", 5).unwrap().is_empty());
     }
 
     #[test]

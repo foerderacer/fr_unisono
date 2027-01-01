@@ -209,7 +209,7 @@ export function InvoiceInbox({ editing, onReview }: {
                   ) : (
                     <>
                       <p className="mt-1 text-[var(--text-secondary)]">
-                        Optional. Enabling sends the subject, sender, email text, extracted document text and extracted fields (invoice number, vendor, recipient, net/VAT/gross amounts, currency, dates) to TypeSafe for this Nextcloud account. Bank account numbers are redacted from the request. Local checks still guard duplicates, math and bank details. The API key is stored in your computer?s secure password store.
+                        Optional. Enabling Jev sends the subject, sender, email text, extracted document text and invoice details (number, vendor, recipient, amounts, currency and dates) to TypeSafe for this Nextcloud account. Finance masks recognized IBANs, but other bank details may remain in the text. Finance checks duplicates, totals and bank details locally and stores your API key in your computer’s secure password store.
                       </p>
                       <form className="mt-2 flex flex-wrap gap-2" onSubmit={(event) => {
                         event.preventDefault();

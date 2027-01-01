@@ -72,7 +72,7 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
         add!(
             "Structured e-invoice",
             CheckStatus::Pass,
-            "Valid XRechnung / ZUGFeRD / UBL data.",
+            "Found structured invoice data.",
             50,
         );
     }
@@ -94,7 +94,11 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
         add!(
             "Document type",
             CheckStatus::Warning,
-            "No clear invoice wording found in the document.",
+            if fields.structured {
+                "The invoice type is missing or needs manual review."
+            } else {
+                "No clear invoice wording found in the document."
+            },
             -10,
         );
     }
@@ -152,6 +156,19 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             CheckStatus::Warning,
             "An invoice amount exceeds the ledger limit.",
             0
+        );
+    }
+    if fields.gross_cents.is_some_and(|gross| gross <= 0)
+        || fields.prepaid_cents.is_some_and(|prepaid| prepaid < 0)
+        || fields
+            .payable_cents()
+            .is_some_and(|due| due <= 0 || due > crate::MAX_ABS_AMOUNT_CENTS)
+    {
+        add!(
+            "Payment amount",
+            CheckStatus::Warning,
+            "Check the total, prepayment and remaining balance before adding this invoice.",
+            0,
         );
     }
     if let Some(due) = fields.due_payable_cents {

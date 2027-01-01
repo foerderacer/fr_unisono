@@ -196,7 +196,28 @@ pub(super) fn state_text(
                 let text = doc
                     .descendants()
                     .filter(|n| n.is_text())
-                    .filter_map(|n| n.text())
+                    .filter_map(|n| {
+                        // Never rely on the spelling of an account number in a
+                        // dedicated payment field, including domestic accounts.
+                        if n.ancestors().any(|a| {
+                            a.is_element()
+                                && matches!(
+                                    a.tag_name().name(),
+                                    "IBAN"
+                                        | "IBANID"
+                                        | "ProprietaryID"
+                                        | "PaymentMeans"
+                                        | "PayeeFinancialAccount"
+                                        | "PayerFinancialAccount"
+                                        | "PayeePartyCreditorFinancialAccount"
+                                        | "PayerPartyDebtorFinancialAccount"
+                                )
+                        }) {
+                            Some("[IBAN]")
+                        } else {
+                            n.text()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 clean(&text)
@@ -254,6 +275,13 @@ fn redact_ibans(text: &str) -> String {
             .unwrap_or(' ')
             .to_string()
     });
+    // Text extraction can introduce discretionary hyphens, zero-width marks
+    // and typographic dashes anywhere, including in the country/check digits.
+    static SEPARATORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cf}\p{Pd}\p{Cc}\u{2212}\u{fffd}&&[^\r\n\t-]]+")
+            .expect("bank separators")
+    });
+    let text = SEPARATORS.replace_all(&text, " ");
     let mut result = String::new();
     let mut last = 0;
     for (start, first) in text.char_indices() {
@@ -262,7 +290,7 @@ fn redact_ibans(text: &str) -> String {
         }
         let mut chars = text[start..]
             .char_indices()
-            .filter(|(_, c)| !c.is_whitespace() && *c != '-')
+            .filter(|(_, c)| !c.is_whitespace() && !matches!(c, '-' | '.' | '/' | '·'))
             .take_while(|(_, c)| c.is_ascii_alphanumeric());
         let Some((_, a)) = chars.next() else { continue };
         let Some((_, b)) = chars.next() else { continue };
@@ -409,6 +437,23 @@ mod tests {
         assert_eq!(json["email"]["message"], "x[IBAN]");
         assert_eq!(json["documentText"], "123 [IBAN]");
         assert!(!payload.contains("0130") && !payload.contains("&#"));
+    }
+
+    #[test]
+    fn masks_extraction_separators_in_serialized_requests() {
+        let xml =
+            "<Invoice><PayeeFinancialAccount><ID>1234567890</ID></PayeeFinancialAccount></Invoice>";
+        let payload = state_text(&Default::default(), "", "", "", xml);
+        assert!(!payload.contains("1234567890"));
+        for separator in [
+            "\u{ad}", "&#173;", "&#xAD;", "\u{200b}", "\u{2060}", "‑", "–", "−",
+        ] {
+            let account = format!("D{separator}E89 3704{separator}0044 0532 0130 00");
+            let xml = format!("<Invoice><IBAN>{account}</IBAN></Invoice>");
+            let payload = state_text(&Default::default(), &account, "", &account, &xml);
+            assert_eq!(payload.matches("[IBAN]").count(), 3);
+            assert!(!payload.contains("3704") && !payload.contains("0130"));
+        }
     }
 
     #[test]

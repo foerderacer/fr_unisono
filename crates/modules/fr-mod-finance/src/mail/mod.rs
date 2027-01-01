@@ -361,6 +361,18 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
 /// changing existing reviews, retry timers, or Exchange sync cursors.
 fn backfill_mixed_attachments(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+    // Older versions silently finished staged scans with no readable text.
+    // Revisit those batches once. Recall skips files already in the queue.
+    if tx.execute(
+        "INSERT OR IGNORE INTO finance_meta(key,value) VALUES ('unreadable_attachments_v1','1')",
+        [],
+    ).map_err(sqlite_err)? == 1 {
+        tx.execute(
+            "UPDATE finance_mail_staging SET done=0
+             WHERE done=1 AND attachments_json NOT IN ('','[]')",
+            [],
+        ).map_err(sqlite_err)?;
+    }
     if tx
         .execute(
             "INSERT OR IGNORE INTO finance_meta(key,value) VALUES ('mixed_attachments_v1','1')",
@@ -369,7 +381,7 @@ fn backfill_mixed_attachments(conn: &Connection) -> Result<()> {
         .map_err(sqlite_err)?
         == 0
     {
-        return Ok(());
+        return tx.commit().map_err(sqlite_err);
     }
     {
         let mut query = tx

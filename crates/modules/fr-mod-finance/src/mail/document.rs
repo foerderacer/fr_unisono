@@ -66,6 +66,15 @@ pub struct InvoiceFields {
 }
 
 impl InvoiceFields {
+    pub(super) fn payable_cents(&self) -> Option<i64> {
+        self.due_payable_cents.or_else(|| {
+            let balance = i128::from(self.gross_cents?)
+                - i128::from(self.prepaid_cents.unwrap_or(0))
+                + i128::from(self.payable_rounding_cents.unwrap_or(0));
+            i64::try_from(balance).ok()
+        })
+    }
+
     /// Merge fields found in the email body or sender without overwriting
     /// values that came from the document itself.
     fn merge_context(&mut self, body: &str, sender: &str) {
@@ -181,10 +190,14 @@ pub(super) fn parse_attachment(
         if let Some(xml) = trimmed_text(bytes) {
             fields = from_xml(&xml);
             text = limit_text(&xml);
-            if !fields.structured {
+            if !fields.structured && XmlDocument::parse(&xml).is_err() {
+                fields.scanned = true;
+            } else if !fields.structured {
                 fields = from_text(&text, body, sender);
                 fields.has_text = true;
             }
+        } else {
+            fields.scanned = true;
         }
     } else if let Some(plain) = trimmed_text(bytes) {
         text = limit_text(&plain);
@@ -352,6 +365,23 @@ fn direct_child_text<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'
         .filter(|s| !s.is_empty())
 }
 
+// Only an unambiguous commercial invoice can be posted automatically.
+// Corrections, self-billing and unfamiliar profiles need human review.
+fn structured_kind(parent: roxmltree::Node<'_, '_>, name: &str) -> DocumentKind {
+    let mut codes = parent.children().filter(|n| n.has_tag_name(name));
+    let Some(code) = codes.next() else {
+        return DocumentKind::Other;
+    };
+    if codes.next().is_some() || code.children().count() != 1 {
+        return DocumentKind::Other;
+    }
+    match code.text().map(str::trim) {
+        Some("380") => DocumentKind::Invoice,
+        Some("261" | "381" | "396" | "532") => DocumentKind::CreditNote,
+        _ => DocumentKind::Other,
+    }
+}
+
 fn from_xml(text: &str) -> InvoiceFields {
     let Ok(doc) = XmlDocument::parse(text) else {
         return InvoiceFields::default();
@@ -366,14 +396,14 @@ fn from_xml(text: &str) -> InvoiceFields {
     let mut f = InvoiceFields {
         structured: true,
         has_text: true,
-        kind: if root_name == "CreditNote" || child_text(root, "CreditNote").is_some() {
-            DocumentKind::CreditNote
-        } else {
-            DocumentKind::Invoice
-        },
         ..Default::default()
     };
     if is_ubl {
+        f.kind = if root_name == "CreditNote" {
+            DocumentKind::CreditNote
+        } else {
+            structured_kind(root, "InvoiceTypeCode")
+        };
         f.invoice_number = direct_child_text(root, "ID").map(str::to_owned);
         f.issue_date = child_text(root, "IssueDate").and_then(normalize_date);
         f.due_date = child_text(root, "DueDate").and_then(normalize_date);
@@ -386,8 +416,7 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        let payable =
-            child_text(root, "PayableAmount").and_then(cents_with_currency(&mut f.currency));
+        let payable = child_text(root, "PayableAmount").and_then(parse_xml_cents);
         f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_xml_cents);
         f.payable_rounding_cents =
             child_text(root, "PayableRoundingAmount").and_then(parse_xml_cents);
@@ -396,7 +425,7 @@ fn from_xml(text: &str) -> InvoiceFields {
         let prepaid = f.prepaid_cents.unwrap_or(0);
         let rounding = f.payable_rounding_cents.unwrap_or(0);
         f.gross_cents = child_text(root, "TaxInclusiveAmount")
-            .and_then(cents_with_currency(&mut f.currency))
+            .and_then(parse_xml_cents)
             .or_else(|| {
                 f.net_cents
                     .zip(f.vat_cents)
@@ -420,19 +449,19 @@ fn from_xml(text: &str) -> InvoiceFields {
             .and_then(|n| child_text(n, "RegistrationName"));
         f.recipient = customer.map(str::to_owned);
     } else {
-        let exchanged = root
-            .descendants()
-            .find(|n| local_name(*n) == "ExchangedDocument");
+        let mut headers = root
+            .children()
+            .filter(|n| n.has_tag_name("ExchangedDocument"));
+        let exchanged = headers.next();
+        if let Some(header) = exchanged
+            && headers.next().is_none()
+        {
+            f.kind = structured_kind(header, "TypeCode");
+        }
         f.invoice_number = exchanged
             .and_then(|n| child_text(n, "ID"))
             .filter(|s| !s.starts_with("urn:"))
             .map(str::to_owned);
-        if exchanged
-            .and_then(|n| child_text(n, "TypeCode"))
-            .is_some_and(|code| code == "381")
-        {
-            f.kind = DocumentKind::CreditNote;
-        }
         f.issue_date = child_text(root, "DateTimeString").and_then(normalize_date);
         f.due_date = root
             .descendants()
@@ -448,8 +477,7 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        let gross =
-            child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
+        let gross = child_text(root, "GrandTotalAmount").and_then(parse_xml_cents);
         f.prepaid_cents = child_text(root, "TotalPrepaidAmount")
             .or_else(|| child_text(root, "PrepaidAmount"))
             .and_then(parse_xml_cents);
@@ -472,9 +500,6 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .next()
             })
             .map(str::to_owned);
-        f.currency = f
-            .currency
-            .or_else(|| child_text(root, "InvoiceCurrencyCode").map(str::to_owned));
         f.recipient = root
             .descendants()
             .find(|n| local_name(*n) == "BuyerTradeParty")
@@ -511,7 +536,7 @@ fn from_xml(text: &str) -> InvoiceFields {
     // a derived total or a zero adjustment, including when outside i64.
     if amounts
         .iter()
-        .any(|n| n.text().and_then(parse_xml_cents).is_none())
+        .any(|n| n.children().count() != 1 || n.text().and_then(parse_xml_cents).is_none())
     {
         f.gross_cents = None;
     }
@@ -529,38 +554,18 @@ fn from_xml(text: &str) -> InvoiceFields {
     f.currency_mismatch = all_currencies
         .iter()
         .any(|c| !supported_currency(c) || all_currencies.first().is_some_and(|first| first != c));
-    f.currency = declared.or(f.currency).or_else(|| {
-        root.descendants()
-            .filter_map(|n| n.attribute("currencyID"))
-            .next()
-            .map(str::to_owned)
-    });
+    f.currency = declared.or_else(|| amount_currencies.first().cloned());
     f.currency = f.currency.filter(|code| supported_currency(code));
     f
 }
 
-fn cents_with_currency<'a>(
-    currency: &'a mut Option<String>,
-) -> impl FnOnce(&str) -> Option<i64> + 'a {
-    move |raw| {
-        if currency.is_none() {
-            *currency = raw
-                .split_whitespace()
-                .find(|part| part.len() == 3 && part.chars().all(|c| c.is_ascii_alphabetic()))
-                .map(|s| s.to_ascii_uppercase());
-        }
-        parse_xml_cents(raw)
-    }
-}
-
-/// EN 16931 XML decimal: optional sign/currency, digits with 0-2 decimals, no grouping separators.
+/// One optional sign and digits with up to two decimals. Currency belongs in XML metadata.
 fn parse_xml_cents(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let negative = s.starts_with('-');
-    let s = s
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == '-')
-        .trim();
+    let s = s.strip_prefix(['-', '+']).unwrap_or(s);
     let (whole, frac) = match s.split_once('.') {
+        Some((_, "")) => return None,
         Some((w, f)) => (w, f),
         None => (s, ""),
     };
@@ -848,7 +853,7 @@ fn find_amount_filtered(
     exclude: &[&str],
 ) -> (Option<i64>, Option<String>) {
     let re = regex::Regex::new(
-        r"(-?[A-Z]{3}\s*)?(-?[0-9][0-9\s.,]*[0-9]|[0-9])\s*(€|\$|£|EUR|USD|GBP|CHF)?",
+        r"(-?[A-Z]{3}\s*)?(-?[0-9](?:[0-9\s.,]*[0-9])?)\s*(€|\$|£|EUR|USD|GBP|CHF)?",
     )
     .ok()
     .unwrap();
@@ -868,7 +873,12 @@ fn find_amount_filtered(
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
             let prefix_iso = cap
                 .get(1)
-                .map(|m| m.as_str().trim().to_ascii_uppercase())
+                .map(|m| {
+                    m.as_str()
+                        .trim()
+                        .trim_start_matches('-')
+                        .to_ascii_uppercase()
+                })
                 .filter(|v| supported_currency(v));
             let suffix_iso = following
                 .get(..3)
@@ -884,11 +894,14 @@ fn find_amount_filtered(
             if (has_decimal || direct_currency.is_some())
                 && let Some(mut cents) = parse_text_cents(raw, direct_currency.is_some())
             {
-                if cap
-                    .get(1)
-                    .is_some_and(|m| m.as_str().trim_start().starts_with('-'))
+                let before = line[..cap.get(0).unwrap().start()].trim_end();
+                if before.ends_with(['-', '−', '–', '('])
+                    || following.starts_with(['-', '−', '–', ')'])
+                    || cap
+                        .get(1)
+                        .is_some_and(|m| m.as_str().trim_start().starts_with('-'))
                 {
-                    cents = -cents;
+                    cents = -cents.abs();
                 }
                 return (Some(cents), currency);
             }
@@ -916,7 +929,12 @@ fn parse_text_cents(raw: &str, allow_integer: bool) -> Option<i64> {
         if digits.is_empty() || digits.len() > 12 {
             return None;
         }
-        return digits.parse::<i64>().ok()?.checked_mul(100);
+        let amount = digits.parse::<i64>().ok()?.checked_mul(100)?;
+        return Some(if raw.starts_with('-') {
+            -amount
+        } else {
+            amount
+        });
     }
     parse_cents(raw)
 }
@@ -967,6 +985,7 @@ mod tests {
     fn parses_ubl_invoice_fields() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">
+          <InvoiceTypeCode>380</InvoiceTypeCode>
           <cbc:ID xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">RE-2026-0815</cbc:ID>
           <cbc:IssueDate xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">2026-12-01</cbc:IssueDate>
           <cbc:DueDate xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">2026-12-15</cbc:DueDate>
@@ -1132,6 +1151,21 @@ mod tests {
 
     #[test]
     fn billing_reference_alone_is_not_a_recipient_and_signed_totals_stay_negative() {
+        for value in [
+            "-119 EUR",
+            "EUR -119",
+            "−119.00 EUR",
+            "(119.00 EUR)",
+            "- EUR 119",
+            "119 EUR-",
+        ] {
+            let line = format!("Gesamtbetrag: {value}");
+            assert_eq!(
+                find_amount(&line, &["gesamtbetrag"]).0,
+                Some(-11900),
+                "{value}"
+            );
+        }
         let text = "Bezug: Rechnung für FördeRacer vom 01.12.2026\nGesamtbetrag: -119.00 EUR\nNettobetrag: -100.00 EUR\nUmsatzsteuer: -19.00 EUR";
         let (f, _) = parse_attachment(
             "invoice.pdf",
@@ -1190,6 +1224,57 @@ mod tests {
             !super::super::decision::assess(&f, &super::super::decision::History::default())
                 .auto_add
         );
+    }
+
+    #[test]
+    fn structured_types_and_signed_totals_gate_posting_for_known_suppliers() {
+        use super::super::decision::{History, assess, normalize_key};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        let xml = "<CrossIndustryInvoice>
+            <ExchangedDocument><ID>123</ID><TypeCode>380</TypeCode></ExchangedDocument>
+            <SellerTradeParty><Name>Example Parts</Name></SellerTradeParty>
+            <BuyerTradeParty><Name>FoerdeRacer</Name></BuyerTradeParty>
+            <InvoiceCurrencyCode>EUR</InvoiceCurrencyCode>
+            <TaxBasisTotalAmount>100.00</TaxBasisTotalAmount>
+            <TaxTotalAmount>19.00</TaxTotalAmount>
+            <GrandTotalAmount>119.00</GrandTotalAmount>
+        </CrossIndustryInvoice>";
+        let verify = |text: &str| {
+            let (f, _) = parse_attachment(
+                "doc.xml",
+                "application/xml",
+                text.as_bytes(),
+                "Invoice total 119.00 EUR",
+                "",
+            );
+            assess(&f, &history).auto_add
+        };
+        assert!(verify(xml));
+        for code in ["261", "381", "999", "384", ""] {
+            assert!(!verify(&xml.replace("380", code)));
+            let ubl = format!("<Invoice><InvoiceTypeCode>{code}</InvoiceTypeCode></Invoice>");
+            assert_ne!(from_xml(&ubl).kind, DocumentKind::Invoice);
+        }
+        assert_eq!(
+            from_xml(&xml.replace("380", "261")).kind,
+            DocumentKind::CreditNote
+        );
+        assert!(!verify(&xml.replace("<TypeCode>380</TypeCode>", "")));
+        assert!(!verify(
+            &xml.replace("</TypeCode>", "</TypeCode><TypeCode>261</TypeCode>")
+        ));
+        for prefix in ["EUR -", "--", "- ", "+-", "USD ", "-"] {
+            let invalid = xml
+                .replace(">100.00", &format!(">{prefix}100.00"))
+                .replace(">19.00", &format!(">{prefix}19.00"))
+                .replace(">119.00", &format!(">{prefix}119.00"));
+            assert!(!verify(&invalid), "{prefix}");
+        }
+        assert_eq!(parse_xml_cents("-119.00"), Some(-11900));
+        assert_eq!(parse_xml_cents("+119.00"), Some(11900));
+        assert_eq!(parse_xml_cents("EUR -119.00"), None);
+        assert!(!verify(&xml.replace("119.00", "119.00<!-- split -->1")));
     }
 
     #[test]
