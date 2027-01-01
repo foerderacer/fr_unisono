@@ -63,6 +63,10 @@ pub struct InvoiceFields {
     pub due_payable_cents: Option<i64>,
     #[specta(type = Option<f64>)]
     pub payable_rounding_cents: Option<i64>,
+    // Transient parser signal. The resulting review warning is persisted.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub ambiguous_balance: bool,
 }
 
 impl InvoiceFields {
@@ -164,11 +168,16 @@ pub(super) fn parse_attachment(
                 .unwrap_or(false);
 
     if is_pdf {
-        if let Some(xml) = embedded_xml(bytes) {
-            fields = from_xml(&xml);
-            text = limit_text(&xml);
+        match embedded_xml(bytes) {
+            Ok(Some(xml)) => {
+                fields = from_xml(&xml);
+                text = limit_text(&xml);
+                fields.scanned = !fields.structured;
+            }
+            Err(_) => fields.scanned = true,
+            Ok(None) => (),
         }
-        if !fields.structured {
+        if !fields.structured && !fields.scanned {
             let extracted =
                 pdf_text(bytes).or_else(|| pdf_extract::extract_text_from_mem(bytes).ok());
             if let Some(extracted) = extracted {
@@ -310,39 +319,96 @@ fn trimmed_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// ZUGFeRD invoices carry a structured XML document inside the PDF's EmbeddedFiles name tree.
-fn embedded_xml(bytes: &[u8]) -> Option<String> {
-    let doc = lopdf::Document::load_mem(bytes).ok()?;
-    let names = doc.catalog().ok()?.get(b"Names").ok()?.as_dict().ok()?;
-    let embedded = names.get(b"EmbeddedFiles").ok()?.as_dict().ok()?;
-    let entries = embedded.get(b"Names").ok()?.as_array().ok()?;
-    for pair in entries.chunks(2) {
-        let Some(key) = pair.first().and_then(|o| o.as_str().ok()) else {
-            continue;
-        };
-        if !key.to_ascii_lowercase().ends_with(b".xml") {
-            continue;
-        }
-        let Some(file_ref) = pair.get(1).and_then(|o| o.as_reference().ok()) else {
-            continue;
-        };
-        let file = doc.get_object(file_ref).ok()?.as_dict().ok()?;
-        let stream_ref = file
-            .get(b"EF")
-            .ok()?
-            .as_dict()
-            .ok()?
-            .get(b"F")
-            .ok()?
-            .as_reference()
-            .ok()?;
-        let stream = doc.get_object(stream_ref).ok()?.as_stream().ok()?;
-        let content = stream.decompressed_content().ok()?;
-        if let Ok(text) = String::from_utf8(content) {
-            return Some(text);
+/// Ok(None) is reserved for ordinary PDFs. A broken or ambiguous attachment
+/// tree must never allow visible text to override a structured credit note.
+fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
+    use lopdf::{Error, decode_text_string};
+    let doc = lopdf::Document::load_mem(bytes)?;
+    let catalog = doc.catalog()?;
+    let mut files = Vec::new();
+    if catalog.has(b"Names") {
+        let names = catalog.get_deref(b"Names", &doc)?.as_dict()?;
+        if names.has(b"EmbeddedFiles") {
+            let mut queue = vec![names.get(b"EmbeddedFiles")?];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(node) = queue.pop() {
+                let (id, object) = doc.dereference(node)?;
+                if let Some(id) = id
+                    && !visited.insert(id)
+                {
+                    return Err(Error::ReferenceCycle(id));
+                }
+                let tree = object.as_dict()?;
+                if tree.has(b"Kids") {
+                    let children = tree.get_deref(b"Kids", &doc)?.as_array()?;
+                    if children.is_empty()
+                        || tree.has(b"Names")
+                        || children.len() + queue.len() > 256
+                    {
+                        return Err(Error::ReferenceLimit);
+                    }
+                    queue.extend(children);
+                } else {
+                    let entries = tree.get_deref(b"Names", &doc)?.as_array()?;
+                    let (pairs, remainder) = entries.as_chunks::<2>();
+                    if pairs.is_empty() || !remainder.is_empty() || files.len() + pairs.len() > 256
+                    {
+                        return Err(Error::InvalidStream("Invalid embedded file list".into()));
+                    }
+                    for [key, file] in pairs {
+                        let name = decode_text_string(doc.dereference(key)?.1)?;
+                        files.push((Some(name), file));
+                    }
+                }
+            }
         }
     }
-    None
+    // PDF/A-3 also exposes associated files through the catalog's AF array.
+    if catalog.has(b"AF") {
+        let associated = catalog.get_deref(b"AF", &doc)?.as_array()?;
+        if associated.len() > 256 {
+            return Err(Error::ReferenceLimit);
+        }
+        files.extend(associated.iter().map(|file| (None, file)));
+    }
+    let mut xml = None;
+    let mut streams = std::collections::HashSet::new();
+    for (name, spec) in files {
+        let file = doc.dereference(spec)?.1.as_dict()?;
+        let mut is_xml = name.is_some_and(|s| s.trim().to_ascii_lowercase().ends_with(".xml"));
+        for key in [b"F".as_slice(), b"UF"] {
+            if file.has(key) {
+                let filename = decode_text_string(file.get_deref(key, &doc)?)?;
+                is_xml |= filename.trim().to_ascii_lowercase().ends_with(".xml");
+            }
+        }
+        let ef = file.get_deref(b"EF", &doc)?.as_dict()?;
+        if !ef.has(b"F") && !ef.has(b"UF") {
+            return Err(Error::DictKey("F".into()));
+        }
+        for key in [b"F".as_slice(), b"UF"] {
+            if !ef.has(key) {
+                continue;
+            }
+            let (id, object) = doc.dereference(ef.get(key)?)?;
+            let stream = object.as_stream()?;
+            let xml_mime = stream
+                .dict
+                .get_deref(b"Subtype", &doc)
+                .and_then(|s| s.as_name())
+                .is_ok_and(|s| s.to_ascii_lowercase().ends_with(b"xml"));
+            if !(is_xml || xml_mime) || id.is_some_and(|id| !streams.insert(id)) {
+                continue;
+            }
+            let text = String::from_utf8(stream.get_plain_content()?)
+                .map_err(|_| Error::CharacterEncoding)?;
+            if xml.as_ref().is_some_and(|previous| previous != &text) {
+                return Err(Error::InvalidStream("Conflicting embedded invoices".into()));
+            }
+            xml = Some(text);
+        }
+    }
+    Ok(xml)
 }
 
 fn local_name<'a>(node: roxmltree::Node<'a, '_>) -> &'a str {
@@ -585,6 +651,79 @@ fn parse_xml_cents(raw: &str) -> Option<i64> {
     Some(if negative { -total } else { total })
 }
 
+// Match settlement labels separately from the gross total. A missing, conflicting
+// or unreadable balance must not silently turn a partly paid bill into a full one.
+fn text_settlement(text: &str, fields: &mut InvoiceFields) -> Vec<String> {
+    use std::sync::LazyLock;
+    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?:
+                (?P<prepaid>
+                    pre[-\s]?paid(?:\s+amount)? | pre[-\s]?payments? | advance\s+payments?
+                    | deposit(?:\s+paid)? | payments?\s+(?:received|made|applied)
+                    | (?:amount\s+)?paid(?:\s+in\s+full)? | settled
+                    | (?:an|voraus|abschlags|teil)zahlung(?:en)? | vorkasse
+                    | bezahlt | gezahlt | geleistet | beglichen | zahlungseingang
+                    | erhaltene\s+zahlungen | verrechnete\s+zahlungen
+                )
+                | (?P<due>
+                    amount\s+(?:due|payable|outstanding|to\s+pay)
+                    | (?:outstanding|remaining|open|unpaid)\s+(?:amount|balance)
+                    | balance(?:\s+due|\s+payable)? | total\s+(?:due|payable)
+                    | zu\s+zahlender\s+betrag | zu\s+zahlen | offener\s+betrag
+                    | verbleibender\s+betrag | fälliger\s+betrag | noch\s+offen
+                    | zahlbetrag | restbetrag | restzahlung | restsaldo | saldo
+                )
+                | (?P<round>rounding(?:\s+adjustment)? | rundung(?:sdifferenz)?)
+            )\b",
+        )
+        .expect("settlement labels")
+    });
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^\s*[:=]?\s*(?:([a-z]{3}|€|£|\$)\s*)?([+-]?[0-9]+(?:[.,][0-9]{2})?)\s*([a-z]{3}|€|£|\$)?\s*$",
+        ).expect("settlement amount")
+    });
+    let mut currencies = Vec::new();
+    for line in text.lines() {
+        let Some(label) = LABEL.captures(line) else {
+            continue;
+        };
+        let tail = &line[label.get(0).unwrap().end()..];
+        let Some(value) = VALUE.captures(tail) else {
+            fields.ambiguous_balance = true;
+            continue;
+        };
+        for index in [1, 3] {
+            if let Some(code) = value.get(index) {
+                let code = currency_from_symbol(&code.as_str().to_ascii_uppercase());
+                fields.ambiguous_balance |= !supported_currency(&code);
+                currencies.push(code);
+            }
+        }
+        let Some(cents) = parse_xml_cents(&value[2].replace(',', ".")) else {
+            fields.ambiguous_balance = true;
+            continue;
+        };
+        let slot = if label.name("prepaid").is_some() {
+            &mut fields.prepaid_cents
+        } else if label.name("round").is_some() {
+            &mut fields.payable_rounding_cents
+        } else {
+            &mut fields.due_payable_cents
+        };
+        if slot.replace(cents).is_some_and(|prior| prior != cents) {
+            fields.ambiguous_balance = true;
+        }
+    }
+    if fields.due_payable_cents.is_none()
+        && (fields.prepaid_cents.is_some() || fields.payable_rounding_cents.is_some())
+    {
+        fields.ambiguous_balance = true;
+    }
+    currencies
+}
+
 fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
     let combined = format!("{text}\n{body}");
     let mut f = InvoiceFields {
@@ -606,23 +745,36 @@ fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
         kind: classify_document(&combined),
         ..Default::default()
     };
+    let mut currencies = text_settlement(text, &mut f);
     let (gross, gross_currency) = find_amount_filtered(
         text,
         &[
             "rechnungsbetrag",
             "gesamtbetrag",
             "bruttobetrag",
-            "zu zahlender betrag",
-            "offener betrag",
-            "zahlbetrag",
-            "amount due",
+            "gross amount",
+            "gross total",
+            "invoice total",
             "grand total",
             "total amount",
             "total",
         ],
-        &["subtotal", "net total", "tax exclusive"],
+        &[
+            "subtotal",
+            "net total",
+            "tax exclusive",
+            "total due",
+            "total payable",
+            "total paid",
+            "total prepaid",
+            "total amount due",
+            "total amount paid",
+        ],
     );
     f.gross_cents = gross;
+    if gross.is_none() && f.prepaid_cents.is_none() && f.payable_rounding_cents.is_none() {
+        f.gross_cents = f.due_payable_cents;
+    }
     let (net, net_currency) = find_amount(
         text,
         &["nettobetrag", "summe netto", "net amount", "subtotal"],
@@ -630,20 +782,22 @@ fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
     f.net_cents = net;
     let (vat, vat_currency) = find_amount(text, &["umsatzsteuer", "mwst", "vat", "tax amount"]);
     f.vat_cents = vat;
-    let currencies: Vec<String> = [
-        gross_currency.clone(),
-        net_currency.clone(),
-        vat_currency.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    currencies.extend(
+        [
+            gross_currency.clone(),
+            net_currency.clone(),
+            vat_currency.clone(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     f.currency_mismatch = currencies
         .iter()
         .any(|c| currencies.first().is_some_and(|first| first != c));
     f.currency = gross_currency
         .or(net_currency)
         .or(vat_currency)
+        .or_else(|| currencies.first().cloned())
         .or_else(|| find_currency(text));
     if f.vendor.is_none() {
         f.vendor = Some(clean_vendor(sender));
@@ -980,6 +1134,137 @@ fn parse_cents(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_pdf(settlement: &str, embedded: Option<(&str, &str)>) -> Vec<u8> {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let mut content = String::from("BT /F1 12 Tf 40 780 Td 20 TL ");
+        for line in format!(
+            "Invoice number: RE-101\nVendor: Example Parts\nBill to: FoerdeRacer\nNet amount: 100.00 EUR\nVAT: 19.00 EUR\nGrand total: 119.00 EUR\n{settlement}"
+        ).lines() {
+            content.push_str(&format!("({line}) Tj T* "));
+        }
+        content.push_str("ET");
+        let stream = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => stream,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }
+            .into(),
+        );
+        let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages };
+        if let Some((layout, xml)) = embedded {
+            let xml_stream = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "EmbeddedFile"
+                },
+                xml.as_bytes().to_vec(),
+            ));
+            let ef = doc.add_object(dictionary! { "F" => xml_stream });
+            let key = Object::string_literal("factur-x.xml");
+            let spec = doc
+                .add_object(dictionary! { "Type" => "Filespec", "F" => key.clone(), "EF" => ef });
+            let pairs = doc.add_object(Object::Array(vec![key, spec.into()]));
+            let leaf = dictionary! { "Names" => pairs };
+            match layout {
+                "direct" => catalog.set("Names", dictionary! { "EmbeddedFiles" => leaf }),
+                "associated" => catalog.set("AF", vec![spec.into()]),
+                "broken" => catalog.set(
+                    "Names",
+                    dictionary! { "EmbeddedFiles" => doc.new_object_id() },
+                ),
+                _ => {
+                    let leaf = doc.add_object(leaf);
+                    let tree = doc.add_object(dictionary! { "Kids" => vec![leaf.into()] });
+                    let names = doc.add_object(dictionary! { "EmbeddedFiles" => tree });
+                    catalog.set("Names", names);
+                    catalog.set("AF", vec![spec.into()]);
+                }
+            }
+        }
+        let root = doc.add_object(catalog);
+        doc.trailer.set("Root", root);
+        let mut result = Vec::new();
+        doc.save_to(&mut result).unwrap();
+        result
+    }
+
+    #[test]
+    fn pdf_attachment_references_cannot_hide_credit_notes_or_invalid_xml() {
+        let xml = "<CrossIndustryInvoice><ExchangedDocument><TypeCode>261</TypeCode></ExchangedDocument></CrossIndustryInvoice>";
+        for layout in ["direct", "indirect", "associated", "broken"] {
+            let pdf = sample_pdf("", Some((layout, xml)));
+            let (f, _) = parse_attachment("invoice.pdf", "", &pdf, "Invoice", "");
+            if layout == "broken" {
+                assert!(f.scanned);
+            } else {
+                assert_eq!(f.kind, DocumentKind::CreditNote, "{layout}");
+                assert!(f.structured);
+            }
+            assert!(f.gross_cents.is_none());
+        }
+        let pdf = sample_pdf("", Some(("indirect", "<broken>")));
+        let (f, _) = parse_attachment("invoice.pdf", "", &pdf, "", "");
+        assert!(f.scanned && f.gross_cents.is_none());
+    }
+
+    #[test]
+    fn prepaid_pdf_uses_only_a_reconciled_positive_balance() {
+        use super::super::decision::{History, assess, normalize_key};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        for (settlement, due, auto) in [
+            (
+                "Prepaid: 100.00 EUR\nBalance due: 19.00 EUR",
+                Some(1900),
+                true,
+            ),
+            (
+                "Bereits gezahlt: 100,00 EUR\nRestbetrag: 19,00 EUR",
+                Some(1900),
+                true,
+            ),
+            (
+                "Amount paid: 119.00 EUR\nAmount due: 0.00 EUR",
+                Some(0),
+                false,
+            ),
+            ("Amount due: 19.00 EUR", Some(1900), false),
+            (
+                "Deposit: 100.00 EUR\nBalance due: 20.00 EUR",
+                Some(2000),
+                false,
+            ),
+            (
+                "Prepaid: 100.00 USD\nBalance due: 19.00 EUR",
+                Some(1900),
+                false,
+            ),
+            ("Paid in full", None, false),
+            ("Anzahlung: 100 EUR", None, false),
+            ("Amount due: unknown", None, false),
+        ] {
+            let pdf = sample_pdf(settlement, None);
+            let (f, text) = parse_attachment("doc.pdf", "application/pdf", &pdf, "", "");
+            assert_eq!(f.gross_cents, Some(11900), "{text}");
+            assert_eq!(f.due_payable_cents, due, "{text}");
+            let result = assess(&f, &history);
+            assert_eq!(result.auto_add, auto, "{text}: {:?}", result.checks);
+            if auto {
+                assert_eq!(f.payable_cents(), Some(1900));
+            }
+        }
+    }
 
     #[test]
     fn parses_ubl_invoice_fields() {

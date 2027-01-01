@@ -76,7 +76,7 @@ it("shows the email text and extracted invoice fields on a candidate", async () 
         invoiceNumber: "RE-101", vendor: "Example GmbH", recipient: null,
         netCents: 20000, vatCents: 3800, grossCents: 23800, currency: "EUR",
         issueDate: "2026-03-01", dueDate: "2026-03-15", iban: null,
-        kind: "invoice", structured: false, scanned: false, hasText: true, currencyMismatch: false, prepaidCents: null, duePayableCents: null, payableRoundingCents: null,
+        kind: "invoice", structured: false, scanned: false, hasText: true, currencyMismatch: false, prepaidCents: 21900, duePayableCents: 1900, payableRoundingCents: null,
       },
     }],
   });
@@ -87,6 +87,8 @@ it("shows the email text and extracted invoice fields on a candidate", async () 
     expect(modal.textContent).toContain("Anbei unsere Rechnung");
     expect(modal.textContent).toContain("RE-101");
     expect(modal.textContent).toContain("238.00");
+    expect(modal.textContent).toContain("Balance due");
+    expect(modal.textContent).toContain("19.00");
   } finally {
     await act(async () => root.unmount());
     host.remove();

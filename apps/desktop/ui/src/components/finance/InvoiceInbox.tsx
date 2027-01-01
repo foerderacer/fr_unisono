@@ -272,7 +272,10 @@ export function InvoiceInbox({ editing, onReview }: {
                           {item.fields.invoiceNumber && <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">No. {item.fields.invoiceNumber}</span>}
                           {item.fields.vendor && <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">{item.fields.vendor}</span>}
                           {item.fields.grossCents != null && item.fields.currency && (
-                            <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">{formatCurrencyCents(item.fields.grossCents, item.fields.currency)}</span>
+                            <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">Total {formatCurrencyCents(item.fields.grossCents, item.fields.currency)}</span>
+                          )}
+                          {item.fields.duePayableCents != null && item.fields.currency && (
+                            <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">Balance due {formatCurrencyCents(item.fields.duePayableCents, item.fields.currency)}</span>
                           )}
                           {item.fields.dueDate && <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">Due {item.fields.dueDate}</span>}
                           {item.fields.iban && <span className="rounded bg-[var(--secondary)] px-1.5 py-0.5">IBAN …{item.fields.iban.slice(-4)}</span>}

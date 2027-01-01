@@ -171,13 +171,20 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             0,
         );
     }
-    if let Some(due) = fields.due_payable_cents {
+    if fields.ambiguous_balance {
+        add!(
+            "Payable balance",
+            CheckStatus::Warning,
+            "Check the payment details and remaining balance in the original document.",
+            0,
+        );
+    } else if let Some(due) = fields.due_payable_cents {
         let prepaid = fields.prepaid_cents.unwrap_or(0);
         let rounding = fields.payable_rounding_cents.unwrap_or(0);
         let expected = fields
             .gross_cents
             .map(|gross| i128::from(gross) - i128::from(prepaid) + i128::from(rounding));
-        if expected.is_none_or(|value| (value - i128::from(due)).abs() > 2) {
+        if expected.is_none_or(|value| value != i128::from(due)) {
             add!(
                 "Payable balance",
                 CheckStatus::Warning,
