@@ -1,6 +1,10 @@
 # Local planning docs (never committed)
 .plan/
 
+# Blood compiler cache/artifacts
+.blood/
+crates/modules/fr-mod-orders/runtime/
+
 # Local environment overrides (never commit secrets or private URLs)
 .env
 .env.*

@@ -36,6 +36,12 @@ fn main() {
 
     let blood_bin = env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".to_owned());
     let target_triple = env::var("TARGET").unwrap_or_default();
+    if target_os == "macos" && target_triple == "x86_64-apple-darwin" {
+        panic!(
+            "Blood 0.0.30 only supports staticlib on aarch64-apple-darwin; \
+             building the Orders core for x86_64 macOS is not supported."
+        );
+    }
     let (kind, lib_name, runtime_lib): (&str, &str, Option<&str>) = match target_os.as_str() {
         "windows" => ("cdylib", "bestell_core.dll", Some("bestell_core.dll")),
         "macos" => ("staticlib", "libbestell_core.a", None),
@@ -107,17 +113,31 @@ fn main() {
     // binaries in target/<profile> and test executables in target/<profile>/deps.
     // OUT_DIR lives at target/<profile>/build/<package>/<hash>/out (or an older flat layout), so
     // find the nearest `build` ancestor and use its parent as the profile directory.
-    if let Some(shared) = runtime_lib
-        && let Some(profile_dir) = out_dir
+    if let Some(shared) = runtime_lib {
+        if let Some(profile_dir) = out_dir
             .ancestors()
             .find(|path| path.file_name().is_some_and(|name| name == "build"))
             .and_then(Path::parent)
-    {
-        for destination in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
-            if destination.is_dir() {
-                let dest = destination.join(shared);
-                let _ = fs::copy(&lib_path, &dest);
+        {
+            for destination in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
+                if destination.is_dir() {
+                    let dest = destination.join(shared);
+                    let _ = fs::copy(&lib_path, &dest);
+                }
             }
         }
+        // Tauri validates `bundle.resources` during every fr-desktop build (including debug /
+        // clippy). Stage the built DLL at a stable, gitignored path that exists regardless of
+        // whether Cargo is building debug or release; the release build overwrites it with the
+        // optimized DLL before bundling.
+        let runtime_dir = manifest_dir.join("runtime");
+        let _ = fs::create_dir_all(&runtime_dir);
+        let staging = runtime_dir.join(shared);
+        fs::copy(&lib_path, &staging).unwrap_or_else(|err| {
+            panic!(
+                "failed to stage Blood runtime DLL at `{}`: {err}",
+                staging.display()
+            )
+        });
     }
 }

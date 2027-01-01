@@ -91,6 +91,12 @@ fn call_blood(request_json: &str) -> Result<String> {
     }
     let needed = usize::try_from(needed)
         .map_err(|_| FrError::Other("The Orders core response is too large.".into()))?;
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+    if needed > MAX_RESPONSE_BYTES {
+        return Err(FrError::Other(
+            "The Orders core response exceeded the 64 MiB safety limit.".into(),
+        ));
+    }
     let mut buffer = vec![0u8; needed];
     #[allow(unsafe_code)]
     let written = unsafe {

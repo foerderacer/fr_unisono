@@ -32,7 +32,7 @@ This file defines the architecture rules, development workflow, and quality stan
 │   ├── fr-talk/                 # Nextcloud Talk OCS chat client, pure file-ID references & SQLite cache
 │   ├── fr-slicer/               # Headless PrusaSlicer CLI runner, MK3S presets, validation & job manager
 │   ├── fr-workflows/            # Automation engine (triggers, steps, MCP tool invocations)
-│   └── modules/                 # Pluggable domain modules (fr-mod-files, fr-mod-docs, fr-mod-talk, fr-mod-slicer, fr-mod-finance, fr-mod-automation)
+│   └── modules/                 # Pluggable domain modules (fr-mod-files, fr-mod-docs, fr-mod-talk, fr-mod-slicer, fr-mod-finance, fr-mod-orders, fr-mod-automation)
 └── apps/
     └── desktop/                 # Tauri v2 desktop app (Windows & macOS)
         ├── src-tauri/           # Thin Tauri bridge (commands, media protocol, updater, tray/window)
@@ -45,6 +45,7 @@ This file defines the architecture rules, development workflow, and quality stan
 3. **Typed IPC Boundary:** All Rust ↔ TypeScript Tauri commands must use strongly typed `serde` structs, exporting TypeScript bindings via `tauri-specta` so backend and frontend contracts never drift.
 4. **Thin Presentation Layer:** Keep business logic, Nextcloud networking, conflict detection, caching, and workflow execution in Rust—not in React components.
 5. **Cross-Platform Parity:** Never assume Windows-only or macOS-only paths, line endings, or OS APIs without proper cross-platform handling (`std::path::PathBuf`, `directories`, `keyring`, `open`).
+6. **Blood Module Core:** `fr-mod-orders` owns its domain rules in `blood/` (Blood 0.0.30, `caps: []`). `build.rs` compiles it to a native library at build time; never commit compiled Blood artifacts. Keep `blood check`, `blood lint`, and `blood test` green alongside Rust checks.
 
 ---
 

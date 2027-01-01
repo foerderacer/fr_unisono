@@ -28,9 +28,9 @@ impl FrModule for OrdersModule {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
             id: "orders".into(),
-            name: "Bestellungen".into(),
+            name: "Orders".into(),
             description: "Track purchase orders from request to approval, ordering, payment, and \
-                          receipt with resort budgets and account balances."
+                          receipt with budget areas and account balances."
                 .into(),
             icon: "clipboard-list".into(),
             version: env!("CARGO_PKG_VERSION").into(),

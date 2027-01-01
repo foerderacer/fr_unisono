@@ -29,7 +29,7 @@ pub fn non_empty(value: Option<str>, field: str, label: str) -> Option<str> fail
             fail invalid("$label is required.", field)
         }
         if trimmed.len() > MAX_LONG_BYTES {
-            fail invalid("$label must be $MAX_LONG_BYTES characters or fewer.", field)
+            fail invalid("$label is too long (maximum $MAX_LONG_BYTES bytes).", field)
         }
         return .Some(trimmed.clone())
     }
@@ -40,7 +40,7 @@ pub fn non_empty(value: Option<str>, field: str, label: str) -> Option<str> fail
 pub fn bounded_opt(value: Option<str>, max_bytes: u64, field: str, label: str) -> Option<str> fails { Problem } {
     let cleaned = clean_opt(value)
     if cleaned is .Some(text) && text.len() > max_bytes {
-        fail invalid("$label must be $max_bytes characters or fewer.", field)
+        fail invalid("$label is too long (maximum $max_bytes bytes).", field)
     }
     cleaned
 }
@@ -94,7 +94,7 @@ fn check_date(value: Option<str>, field: str, label: str) fails { Problem } {
 
 fn check_max_bytes(value: Option<str>, max_bytes: u64, field: str, label: str) fails { Problem } {
     if value is .Some(text) && text.len() > max_bytes {
-        fail invalid("$label must be $max_bytes characters or fewer.", field)
+        fail invalid("$label is too long (maximum $max_bytes bytes).", field)
     }
 }
 
@@ -140,7 +140,7 @@ pub fn validate_order(move order: Order) -> Order fails { Problem } {
         fail invalid("Title is required.", "title")
     }
     if cleaned_title.len() > MAX_TITLE_BYTES {
-        fail invalid("Title must be $MAX_TITLE_BYTES characters or fewer.", "title")
+        fail invalid("Title is too long (maximum $MAX_TITLE_BYTES bytes).", "title")
     }
     order.title = cleaned_title
 
@@ -196,7 +196,7 @@ pub fn validate_template(move template: StandardOrder) -> StandardOrder fails { 
         fail invalid("Title is required.", "title")
     }
     if cleaned_title.len() > MAX_TITLE_BYTES {
-        fail invalid("Title must be $MAX_TITLE_BYTES characters or fewer.", "title")
+        fail invalid("Title is too long (maximum $MAX_TITLE_BYTES bytes).", "title")
     }
     template.title = cleaned_title
     template.link = bounded_opt(template.link, 2000, "link", "Link")?

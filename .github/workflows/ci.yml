@@ -92,6 +92,13 @@ jobs:
       - name: Verify TypeScript IPC bindings are up to date
         run: git diff --exit-code -- apps/desktop/ui/src/bindings/tauri.ts
 
+      - name: Build Tauri application (macOS, no bundle)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop/ui
+        env:
+          FR_DEFAULT_NEXTCLOUD_URL: ${{ vars.FR_DEFAULT_NEXTCLOUD_URL }}
+        run: npm run tauri -- build --no-bundle
+
   frontend-quality:
     name: Frontend Typecheck, Lint & Build
     runs-on: ubuntu-latest
@@ -131,16 +138,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # macOS Tauri builds run inside the single macOS rust-quality job to avoid a second
+        # macOS runner acquisition (hosted arm64 capacity is frequently constrained).
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install pinned Blood toolchain (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.30
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned Blood toolchain (Windows)
         if: runner.os == 'Windows'
@@ -173,3 +175,25 @@ jobs:
         env:
           FR_DEFAULT_NEXTCLOUD_URL: ${{ vars.FR_DEFAULT_NEXTCLOUD_URL }}
         run: npm run tauri -- build --no-bundle
+
+      - name: Verify Windows Blood runtime bundling resource
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/src-tauri/tauri.windows.conf.json'
+          $resources = (Get-Content $configPath -Raw | ConvertFrom-Json).bundle.resources
+          $entry = $resources.PSObject.Properties | Select-Object -First 1
+          if (-not $entry -or $entry.Value -ne 'bestell_core.dll') {
+            throw 'tauri.windows.conf.json must bundle bestell_core.dll next to the executable.'
+          }
+          $source = [System.IO.Path]::GetFullPath((Join-Path (Split-Path $configPath -Parent) $entry.Name))
+          if (-not (Test-Path $source)) {
+            throw "Missing bundled Blood runtime at $source"
+          }
+          if ((Get-Item $source).Length -le 0) {
+            throw "Bundled Blood runtime at $source is empty."
+          }
+          $profileDll = Join-Path $env:GITHUB_WORKSPACE 'target/release/bestell_core.dll'
+          if (-not (Test-Path $profileDll)) {
+            throw "Missing Blood runtime beside the release executable at $profileDll"
+          }

@@ -65,6 +65,7 @@ import { FilesView } from "./views/FilesView";
 import { FinanceView } from "./views/FinanceView";
 import { McpView } from "./views/McpView";
 import { ModuleComingSoonView } from "./views/ModuleComingSoonView";
+import { OrdersView } from "./views/OrdersView";
 import { SettingsView } from "./views/SettingsView";
 import { TalkView } from "./views/TalkView";
 
@@ -122,7 +123,8 @@ function defaultPaneFor(moduleId: string): ModulePaneState {
   // Files and Finance default inspector closed to avoid empty placeholder chrome until an item is selected
   return {
     sidebar: true,
-    inspector: moduleId !== "finance" && moduleId !== "files",
+    inspector:
+      moduleId !== "finance" && moduleId !== "files" && moduleId !== "orders",
   };
 }
 
@@ -932,6 +934,20 @@ export function App() {
           financeFolder={overview.config.financeFolder}
           isNextcloudConnected={isNextcloudConnected}
           onOverviewUpdated={handleOverviewUpdated}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((p) => !p)}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={handleToggleInspector}
+          onSetInspectorOpen={(open) => {
+            if (open) setQuickChatOpen(false);
+            setInspectorOpen(open);
+          }}
+          quickChatInspector={quickChatDrawerNode}
+          banners={globalBanners}
+        />
+      ) : activeModule?.id === "orders" ? (
+        <OrdersView
+          key={`orders-${quickChatAccountKey ?? "signed-out"}`}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}

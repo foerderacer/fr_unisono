@@ -25,7 +25,7 @@ test "summarize counts statuses and aggregates resort and account budgets" {
         decode_order(r#"{"title":"Ordered","approved_date":"2026-01-02","ordered_date":"2026-01-03","resort_id":"r1","amount_cents":3000}"#)?,
         decode_order(r#"{"title":"Paid","approved_date":"2026-01-02","ordered_date":"2026-01-03","paid_date":"2026-01-04","resort_id":"r2","amount_cents":500,"account_id":"a1","estimated_cost_cents":700}"#)?,
         decode_order(r#"{"title":"Received","approved_date":"2026-01-02","ordered_date":"2026-01-03","paid_date":"2026-01-04","received_date":"2026-01-05","resort_id":"r2","amount_cents":250,"account_id":"a1"}"#)?,
-        decode_order(r#"{"title":"Rejected","rejected_date":"2026-01-02","rejection_reason":"No"}"#)?,
+        decode_order(r#"{"title":"Rejected","rejected_date":"2026-01-02","rejection_reason":"No","resort_id":"r1","account_id":"a1","estimated_cost_cents":999,"amount_cents":50}"#)?,
     ]
     let resorts: Vec<ResortInput> = [
         ResortInput { id: "r1", name: "Werkstatt", budget_cents: 5000 },

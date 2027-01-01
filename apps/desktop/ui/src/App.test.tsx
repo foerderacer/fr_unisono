@@ -15,6 +15,7 @@ vi.mock("./views/DocsView", () => ({
     onRevealInFiles ? "Reveal in Files" : "Docs only",
 }));
 vi.mock("./views/FinanceView", () => ({ FinanceView: () => "Finance" }));
+vi.mock("./views/OrdersView", () => ({ OrdersView: () => "Bestellungen" }));
 vi.mock("./views/McpView", () => ({ McpView: () => null }));
 vi.mock("./views/TalkView", () => ({ TalkView: () => null }));
 vi.mock("./views/AutomationsView", () => ({ AutomationsView: () => null }));
@@ -70,7 +71,16 @@ it("lets users hide every module, reopen Settings on restart, and restore the ra
   await act(async () => root.render(<App />));
   expect(host.textContent).toContain("Open in Docs");
   await click("Settings");
-  const labels = ["Files", "Docs", "Finance", "3D Printing", "Chat", "Automations", "MCP / AI"];
+  const labels = [
+    "Files",
+    "Docs",
+    "Finance",
+    "Orders",
+    "3D Printing",
+    "Chat",
+    "Automations",
+    "MCP / AI",
+  ];
   for (const label of labels) {
     await click(`Show ${label}`);
     expect(button(label)).toBeNull();

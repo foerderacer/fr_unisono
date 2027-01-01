@@ -2,6 +2,7 @@ import {
   Blocks,
   BookOpen,
   Box,
+  ClipboardList,
   Cpu,
   Folder,
   Landmark,
@@ -11,8 +12,24 @@ import {
 import type { ModuleDescriptor } from "../bindings/tauri";
 import { NAV_MOD_KEY } from "./platform";
 
-export const PRIMARY_ORDER = ["files", "docs", "finance", "slicer", "talk"] as const;
-const SHORTCUT_ORDER = [...PRIMARY_ORDER, "automation", "mcp"];
+export const PRIMARY_ORDER = [
+  "files",
+  "docs",
+  "finance",
+  "orders",
+  "slicer",
+  "talk",
+] as const;
+const SHORTCUT_ORDER = [
+  "files",
+  "docs",
+  "finance",
+  "slicer",
+  "talk",
+  "automation",
+  "mcp",
+  "orders",
+];
 
 export const MODULE_META: Record<
   string,
@@ -21,6 +38,7 @@ export const MODULE_META: Record<
   files: { label: "Files", shortcut: `${NAV_MOD_KEY}1`, icon: Folder },
   docs: { label: "Docs", shortcut: `${NAV_MOD_KEY}2`, icon: BookOpen },
   finance: { label: "Finance", shortcut: `${NAV_MOD_KEY}3`, icon: Landmark },
+  orders: { label: "Orders", shortcut: `${NAV_MOD_KEY}8`, icon: ClipboardList },
   slicer: { label: "3D Printing", shortcut: `${NAV_MOD_KEY}4`, icon: Box },
   talk: { label: "Chat", shortcut: `${NAV_MOD_KEY}5`, icon: MessageSquare },
   automation: { label: "Automations", shortcut: `${NAV_MOD_KEY}6`, icon: Workflow },
@@ -45,6 +63,8 @@ export function getModuleIcon(mod: ModuleDescriptor) {
       return Workflow;
     case "cpu":
       return Cpu;
+    case "clipboard-list":
+      return ClipboardList;
     default:
       return Blocks;
   }
@@ -77,6 +97,6 @@ export function orderModules(modules: ModuleDescriptor[]) {
 }
 
 export function moduleShortcutTarget(event: KeyboardEvent) {
-  const digit = /^(?:Digit|Numpad)([1-7])$/.exec(event.code)?.[1] ?? event.key;
+  const digit = /^(?:Digit|Numpad)([1-8])$/.exec(event.code)?.[1] ?? event.key;
   return SHORTCUT_ORDER[Number(digit) - 1];
 }

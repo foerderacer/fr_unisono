@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../crates/modules/fr-mod-orders/runtime/bestell_core.dll": "bestell_core.dll"
+    }
+  }
+}

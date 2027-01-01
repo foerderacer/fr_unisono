@@ -1534,10 +1534,20 @@ export type UpsertFormulaRequest_Serialize = {
 	description: string,
 };
 
-/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+/**
+ *  Request payload for creating (no `id`) or updating (with `id`) an order.
+ * 
+ *  Only request-stage fields are editable here; lifecycle dates, actors, payment details and
+ *  status changes go through [`TransitionOrderRequest`] and the Blood transition guards.
+ */
 export type UpsertOrderRequest = UpsertOrderRequest_Serialize | UpsertOrderRequest_Deserialize;
 
-/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+/**
+ *  Request payload for creating (no `id`) or updating (with `id`) an order.
+ * 
+ *  Only request-stage fields are editable here; lifecycle dates, actors, payment details and
+ *  status changes go through [`TransitionOrderRequest`] and the Blood transition guards.
+ */
 export type UpsertOrderRequest_Deserialize = {
 	id?: string | null,
 	number?: string | null,
@@ -1550,29 +1560,17 @@ export type UpsertOrderRequest_Deserialize = {
 	description?: string | null,
 	estimatedCostCents?: number | null,
 	resortId?: string | null,
-	approvedDate?: string | null,
-	approver?: string | null,
 	note?: string | null,
-	orderedDate?: string | null,
-	orderer?: string | null,
 	orderType?: string | null,
 	invoiceReceived?: string | null,
-	paidDate?: string | null,
-	payer?: string | null,
-	amountCents?: number | null,
-	accountId?: string | null,
-	receivedDate?: string | null,
-	recipient?: string | null,
-	storageLocation?: string | null,
-	rejectedDate?: string | null,
-	rejectionReason?: string | null,
-	iban?: string | null,
-	paymentReference?: string | null,
-	invoiceNumber?: string | null,
-	companyName?: string | null,
 };
 
-/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+/**
+ *  Request payload for creating (no `id`) or updating (with `id`) an order.
+ * 
+ *  Only request-stage fields are editable here; lifecycle dates, actors, payment details and
+ *  status changes go through [`TransitionOrderRequest`] and the Blood transition guards.
+ */
 export type UpsertOrderRequest_Serialize = {
 	id: string | null,
 	number: string | null,
@@ -1585,26 +1583,9 @@ export type UpsertOrderRequest_Serialize = {
 	description: string | null,
 	estimatedCostCents: number | null,
 	resortId: string | null,
-	approvedDate: string | null,
-	approver: string | null,
 	note: string | null,
-	orderedDate: string | null,
-	orderer: string | null,
 	orderType: string | null,
 	invoiceReceived: string | null,
-	paidDate: string | null,
-	payer: string | null,
-	amountCents: number | null,
-	accountId: string | null,
-	receivedDate: string | null,
-	recipient: string | null,
-	storageLocation: string | null,
-	rejectedDate: string | null,
-	rejectionReason: string | null,
-	iban: string | null,
-	paymentReference: string | null,
-	invoiceNumber: string | null,
-	companyName: string | null,
 };
 
 /**  Request payload for creating or updating a resort budget. */

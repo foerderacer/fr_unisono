@@ -84,6 +84,9 @@ pub struct Order {
 }
 
 /// Request payload for creating (no `id`) or updating (with `id`) an order.
+///
+/// Only request-stage fields are editable here; lifecycle dates, actors, payment details and
+/// status changes go through [`TransitionOrderRequest`] and the Blood transition guards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertOrderRequest {
@@ -99,27 +102,9 @@ pub struct UpsertOrderRequest {
     #[specta(type = Option<f64>)]
     pub estimated_cost_cents: Option<i64>,
     pub resort_id: Option<String>,
-    pub approved_date: Option<String>,
-    pub approver: Option<String>,
     pub note: Option<String>,
-    pub ordered_date: Option<String>,
-    pub orderer: Option<String>,
     pub order_type: Option<String>,
     pub invoice_received: Option<String>,
-    pub paid_date: Option<String>,
-    pub payer: Option<String>,
-    #[specta(type = Option<f64>)]
-    pub amount_cents: Option<i64>,
-    pub account_id: Option<String>,
-    pub received_date: Option<String>,
-    pub recipient: Option<String>,
-    pub storage_location: Option<String>,
-    pub rejected_date: Option<String>,
-    pub rejection_reason: Option<String>,
-    pub iban: Option<String>,
-    pub payment_reference: Option<String>,
-    pub invoice_number: Option<String>,
-    pub company_name: Option<String>,
 }
 
 /// Request payload for one lifecycle transition.

@@ -107,6 +107,16 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
         capabilities: ["storage", "preview", "mcpServerTools"],
       },
       {
+        id: "orders",
+        name: "Orders",
+        description:
+          "Track purchase orders from request to approval, ordering, payment, and receipt with budget areas and account balances.",
+        icon: "clipboard-list",
+        version: "0.2.0",
+        status: "active",
+        capabilities: ["storage", "mcpServerTools"],
+      },
+      {
         id: "slicer",
         name: "3D Printing",
         description:
