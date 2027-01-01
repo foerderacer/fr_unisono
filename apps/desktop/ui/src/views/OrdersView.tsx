@@ -1,0 +1,2605 @@
+import {
+  BookOpen,
+  Check,
+  ClipboardList,
+  CreditCard,
+  Download,
+  ExternalLink,
+  Landmark,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  ShoppingCart,
+  Trash2,
+  Wallet,
+  X,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import type {
+  Account,
+  OrderAction,
+  OrderStatus,
+  Order_Serialize,
+  OrdersSummary,
+  Resort,
+  StandardOrder_Serialize,
+  TransitionOrderRequest_Deserialize,
+  UpsertOrderRequest_Deserialize,
+  UserFacingError,
+} from "../bindings/tauri";
+import { ErrorBanner } from "../components/ErrorBanner";
+import { InspectorEmptyPane } from "../components/shell/InspectorEmptyPane";
+import { NoticeBanner } from "../components/shell/NoticeBanner";
+import { WorkspaceLayout } from "../components/shell/WorkspaceLayout";
+import { InlineDeleteConfirm } from "../components/ui/InlineDeleteConfirm";
+import { Modal } from "../components/ui/Modal";
+import { IconButton, Kbd } from "../components/ui/Tooltip";
+import {
+  ORDER_ACTION_LABELS,
+  ORDER_STATUS_LABELS,
+  deleteAccount,
+  deleteOrder,
+  deleteResort,
+  deleteStandardOrder,
+  exportOrdersCsv,
+  formatCents,
+  formatCentsPlain,
+  getOrdersSummary,
+  listAccounts,
+  listOrders,
+  listResorts,
+  listStandardOrders,
+  parseAmountToCents,
+  transitionOrder,
+  upsertAccount,
+  upsertOrder,
+  upsertResort,
+  upsertStandardOrder,
+} from "../lib/ordersClient";
+import { QUICK_CHAT_SHORTCUT } from "../lib/platform";
+import {
+  areSingleKeyShortcutsEnabled,
+  hasActiveOverlay,
+  isEditableTarget,
+  useSingleKeyShortcutsEnabled,
+} from "../lib/shortcuts";
+import { openExternalUrl, toUserFacingError } from "../lib/workspaceClient";
+
+interface OrdersViewProps {
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+  onSetInspectorOpen: (open: boolean) => void;
+  quickChatInspector?: React.ReactNode;
+  banners?: React.ReactNode;
+}
+
+type StatusFilter = "all" | OrderStatus;
+
+const STATUS_ORDER: OrderStatus[] = [
+  "open",
+  "approved",
+  "ordered",
+  "paid",
+  "received",
+  "rejected",
+];
+
+const STATUS_BADGE: Record<OrderStatus, string> = {
+  open: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  approved: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  ordered: "border-sky-500/30 bg-sky-500/10 text-sky-300",
+  paid: "border-violet-500/30 bg-violet-500/10 text-violet-300",
+  received: "border-teal-500/30 bg-teal-500/10 text-teal-300",
+  rejected: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+};
+
+const STATUS_DOT: Record<OrderStatus, string> = {
+  open: "bg-amber-400",
+  approved: "bg-emerald-400",
+  ordered: "bg-sky-400",
+  paid: "bg-violet-400",
+  received: "bg-teal-400",
+  rejected: "bg-rose-400",
+};
+
+function todayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+interface OrderDraft {
+  id: string | null;
+  number: string;
+  legacyNumber: string;
+  createdDate: string;
+  creator: string;
+  title: string;
+  quantity: string;
+  link: string;
+  description: string;
+  estimatedCost: string;
+  resortId: string;
+  approvedDate: string;
+  approver: string;
+  note: string;
+  orderedDate: string;
+  orderer: string;
+  orderType: string;
+  invoiceReceived: string;
+  paidDate: string;
+  payer: string;
+  amount: string;
+  accountId: string;
+  receivedDate: string;
+  recipient: string;
+  storageLocation: string;
+  rejectedDate: string;
+  rejectionReason: string;
+  iban: string;
+  paymentReference: string;
+  invoiceNumber: string;
+  companyName: string;
+}
+
+function emptyOrderDraft(): OrderDraft {
+  return {
+    id: null,
+    number: "",
+    legacyNumber: "",
+    createdDate: todayIsoDate(),
+    creator: "",
+    title: "",
+    quantity: "",
+    link: "",
+    description: "",
+    estimatedCost: "",
+    resortId: "",
+    approvedDate: "",
+    approver: "",
+    note: "",
+    orderedDate: "",
+    orderer: "",
+    orderType: "",
+    invoiceReceived: "",
+    paidDate: "",
+    payer: "",
+    amount: "",
+    accountId: "",
+    receivedDate: "",
+    recipient: "",
+    storageLocation: "",
+    rejectedDate: "",
+    rejectionReason: "",
+    iban: "",
+    paymentReference: "",
+    invoiceNumber: "",
+    companyName: "",
+  };
+}
+
+function draftFromOrder(order: Order_Serialize): OrderDraft {
+  return {
+    id: order.id,
+    number: order.number ?? "",
+    legacyNumber: order.legacyNumber ?? "",
+    createdDate: order.createdDate ?? "",
+    creator: order.creator ?? "",
+    title: order.title,
+    quantity:
+      typeof order.quantity === "number" ? String(order.quantity) : "",
+    link: order.link ?? "",
+    description: order.description ?? "",
+    estimatedCost:
+      typeof order.estimatedCostCents === "number"
+        ? formatCentsPlain(order.estimatedCostCents)
+        : "",
+    resortId: order.resortId ?? "",
+    approvedDate: order.approvedDate ?? "",
+    approver: order.approver ?? "",
+    note: order.note ?? "",
+    orderedDate: order.orderedDate ?? "",
+    orderer: order.orderer ?? "",
+    orderType: order.orderType ?? "",
+    invoiceReceived: order.invoiceReceived ?? "",
+    paidDate: order.paidDate ?? "",
+    payer: order.payer ?? "",
+    amount:
+      typeof order.amountCents === "number"
+        ? formatCentsPlain(order.amountCents)
+        : "",
+    accountId: order.accountId ?? "",
+    receivedDate: order.receivedDate ?? "",
+    recipient: order.recipient ?? "",
+    storageLocation: order.storageLocation ?? "",
+    rejectedDate: order.rejectedDate ?? "",
+    rejectionReason: order.rejectionReason ?? "",
+    iban: order.iban ?? "",
+    paymentReference: order.paymentReference ?? "",
+    invoiceNumber: order.invoiceNumber ?? "",
+    companyName: order.companyName ?? "",
+  };
+}
+
+function nullableText(value: string): string | null {
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function draftToRequest(draft: OrderDraft): {
+  request?: UpsertOrderRequest_Deserialize;
+  error?: string;
+} {
+  const title = draft.title.trim();
+  if (!title) return { error: "Title is required." };
+  let quantity: number | null = null;
+  if (draft.quantity.trim()) {
+    const parsed = Number(draft.quantity.trim().replace(",", "."));
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { error: "Quantity must be a number greater than 0." };
+    }
+    quantity = parsed;
+  }
+  let estimatedCostCents: number | null = null;
+  if (draft.estimatedCost.trim()) {
+    estimatedCostCents = parseAmountToCents(draft.estimatedCost);
+    if (estimatedCostCents === null || estimatedCostCents < 0) {
+      return { error: "Estimated cost must be a valid non-negative amount." };
+    }
+  }
+  let amountCents: number | null = null;
+  if (draft.amount.trim()) {
+    amountCents = parseAmountToCents(draft.amount);
+    if (amountCents === null) {
+      return { error: "Amount must be a valid decimal amount (e.g. 45,99)." };
+    }
+  }
+  const request: UpsertOrderRequest_Deserialize = {
+    id: draft.id,
+    number: nullableText(draft.number),
+    legacyNumber: nullableText(draft.legacyNumber),
+    createdDate: nullableText(draft.createdDate),
+    creator: nullableText(draft.creator),
+    title,
+    quantity,
+    link: nullableText(draft.link),
+    description: nullableText(draft.description),
+    estimatedCostCents,
+    resortId: nullableText(draft.resortId),
+    approvedDate: nullableText(draft.approvedDate),
+    approver: nullableText(draft.approver),
+    note: nullableText(draft.note),
+    orderedDate: nullableText(draft.orderedDate),
+    orderer: nullableText(draft.orderer),
+    orderType: nullableText(draft.orderType),
+    invoiceReceived: nullableText(draft.invoiceReceived),
+    paidDate: nullableText(draft.paidDate),
+    payer: nullableText(draft.payer),
+    amountCents,
+    accountId: nullableText(draft.accountId),
+    receivedDate: nullableText(draft.receivedDate),
+    recipient: nullableText(draft.recipient),
+    storageLocation: nullableText(draft.storageLocation),
+    rejectedDate: nullableText(draft.rejectedDate),
+    rejectionReason: nullableText(draft.rejectionReason),
+    iban: nullableText(draft.iban),
+    paymentReference: nullableText(draft.paymentReference),
+    invoiceNumber: nullableText(draft.invoiceNumber),
+    companyName: nullableText(draft.companyName),
+  };
+  return { request };
+}
+
+interface TransitionFormState {
+  actor: string;
+  date: string;
+  reason: string;
+  orderType: string;
+  amount: string;
+  iban: string;
+  paymentReference: string;
+  invoiceNumber: string;
+  companyName: string;
+  accountId: string;
+  storageLocation: string;
+}
+
+const inputClass =
+  "h-8 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none";
+const labelClass =
+  "mb-1 block text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase";
+
+function Field({
+  id,
+  label,
+  children,
+}: {
+  id: string;
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div>
+      <label htmlFor={id} className={labelClass}>
+        {label}
+      </label>
+      {children}
+    </div>
+  );
+}
+
+export function OrdersView({
+  sidebarOpen,
+  onToggleSidebar,
+  inspectorOpen,
+  onToggleInspector,
+  onSetInspectorOpen,
+  quickChatInspector,
+  banners,
+}: OrdersViewProps) {
+  const [orders, setOrders] = useState<Order_Serialize[]>([]);
+  const [resorts, setResorts] = useState<Resort[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [templates, setTemplates] = useState<StandardOrder_Serialize[]>([]);
+  const [summary, setSummary] = useState<OrdersSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<UserFacingError | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [resortFilter, setResortFilter] = useState<string>("all");
+  const [viewTab, setViewTab] = useState<"orders" | "budgets">("orders");
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [mutating, setMutating] = useState(false);
+  const singleKeyEnabled = useSingleKeyShortcutsEnabled();
+
+  const [orderDraft, setOrderDraft] = useState<OrderDraft | null>(null);
+  const [orderFormError, setOrderFormError] = useState<string | null>(null);
+  const [deleteArmed, setDeleteArmed] = useState(false);
+
+  const [transitionState, setTransitionState] = useState<{
+    order: Order_Serialize;
+    action: OrderAction;
+  } | null>(null);
+  const [transitionForm, setTransitionForm] =
+    useState<TransitionFormState | null>(null);
+  const [transitionError, setTransitionError] = useState<UserFacingError | null>(
+    null,
+  );
+
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogError, setCatalogError] = useState<UserFacingError | null>(null);
+  const [resortDraft, setResortDraft] = useState<{
+    id: string | null;
+    name: string;
+    budget: string;
+  }>({ id: null, name: "", budget: "" });
+  const [accountDraft, setAccountDraft] = useState<{
+    id: string | null;
+    name: string;
+    balance: string;
+  }>({ id: null, name: "", balance: "" });
+
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [templateDraft, setTemplateDraft] = useState({
+    title: "",
+    quantity: "",
+    link: "",
+    description: "",
+    estimatedCost: "",
+    resortId: "",
+    orderType: "",
+  });
+
+  const flashNotice = useCallback((message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 4000);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [nextOrders, nextResorts, nextAccounts, nextTemplates, nextSummary] =
+        await Promise.all([
+          listOrders(),
+          listResorts(),
+          listAccounts(),
+          listStandardOrders(),
+          getOrdersSummary(),
+        ]);
+      setOrders(nextOrders);
+      setResorts(nextResorts);
+      setAccounts(nextAccounts);
+      setTemplates(nextTemplates);
+      setSummary(nextSummary);
+    } catch (err) {
+      setError(toUserFacingError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    setDeleteArmed(false);
+  }, [selectedOrderId]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        !areSingleKeyShortcutsEnabled() ||
+        hasActiveOverlay() ||
+        isEditableTarget(event.target)
+      ) {
+        return;
+      }
+      const input = document.querySelector<HTMLInputElement>(
+        'input[aria-label="Search orders"]',
+      );
+      if (input) {
+        event.preventDefault();
+        input.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const selectedOrder = useMemo(
+    () => orders.find((order) => order.id === selectedOrderId) ?? null,
+    [orders, selectedOrderId],
+  );
+
+  const filteredOrders = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return orders.filter((order) => {
+      if (statusFilter !== "all" && order.status !== statusFilter) return false;
+      if (resortFilter !== "all" && order.resortId !== resortFilter) return false;
+      if (!query) return true;
+      return [
+        order.title,
+        order.number,
+        order.creator,
+        order.description,
+        order.note,
+        order.resortName,
+        order.companyName,
+        order.invoiceNumber,
+      ].some((value) => value?.toLowerCase().includes(query));
+    });
+  }, [orders, statusFilter, resortFilter, search]);
+
+  function selectOrder(order: Order_Serialize) {
+    setSelectedOrderId(order.id);
+    onSetInspectorOpen(true);
+  }
+
+  function statusCount(status: OrderStatus): number {
+    return orders.filter((order) => order.status === status).length;
+  }
+
+  function resortCount(resortId: string): number {
+    return orders.filter((order) => order.resortId === resortId).length;
+  }
+
+  function resortName(resortId: string | null): string {
+    if (!resortId) return "—";
+    return resorts.find((resort) => resort.id === resortId)?.name ?? resortId;
+  }
+
+  function accountName(accountId: string | null): string {
+    if (!accountId) return "—";
+    return accounts.find((account) => account.id === accountId)?.name ?? accountId;
+  }
+
+  async function handleSaveOrder() {
+    if (!orderDraft) return;
+    setOrderFormError(null);
+    const { request, error: validationError } = draftToRequest(orderDraft);
+    if (!request) {
+      setOrderFormError(validationError ?? "Please check the order fields.");
+      return;
+    }
+    setMutating(true);
+    try {
+      const saved = await upsertOrder(request);
+      setOrderDraft(null);
+      await loadAll();
+      setSelectedOrderId(saved.id);
+      onSetInspectorOpen(true);
+      flashNotice(orderDraft.id ? "Order updated." : "Order created.");
+    } catch (err) {
+      setOrderFormError(toUserFacingError(err).message);
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function handleDeleteOrder(orderId: string) {
+    setError(null);
+    setMutating(true);
+    try {
+      await deleteOrder(orderId);
+      setDeleteArmed(false);
+      setSelectedOrderId(null);
+      onSetInspectorOpen(false);
+      await loadAll();
+      flashNotice("Order deleted.");
+    } catch (err) {
+      setError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  function openTransition(order: Order_Serialize, action: OrderAction) {
+    setTransitionError(null);
+    setTransitionState({ order, action });
+    setTransitionForm({
+      actor: action === "approve" || action === "reject" ? "" : order.creator ?? "",
+      date: todayIsoDate(),
+      reason: "",
+      orderType: order.orderType ?? "",
+      amount:
+        typeof order.amountCents === "number"
+          ? formatCentsPlain(order.amountCents)
+          : typeof order.estimatedCostCents === "number"
+            ? formatCentsPlain(order.estimatedCostCents)
+            : "",
+      iban: order.iban ?? "",
+      paymentReference: order.paymentReference ?? "",
+      invoiceNumber: order.invoiceNumber ?? "",
+      companyName: order.companyName ?? "",
+      accountId: order.accountId ?? "",
+      storageLocation: order.storageLocation ?? "",
+    });
+  }
+
+  async function handleTransitionSubmit() {
+    if (!transitionState || !transitionForm) return;
+    setTransitionError(null);
+    const { order, action } = transitionState;
+    const payload: TransitionOrderRequest_Deserialize = {
+      action,
+      actor: nullableText(transitionForm.actor),
+      date: nullableText(transitionForm.date),
+      reason: nullableText(transitionForm.reason),
+    };
+    if (action === "markOrdered") {
+      let amountCents: number | null = null;
+      if (transitionForm.amount.trim()) {
+        amountCents = parseAmountToCents(transitionForm.amount);
+        if (amountCents === null) {
+          setTransitionError({
+            code: "invalid_input",
+            title: "Check the amount",
+            message: "Amount must be a valid decimal amount (e.g. 45,99).",
+            recoveryHint: null,
+            technicalDetails: null,
+          });
+          return;
+        }
+      }
+      payload.orderType = nullableText(transitionForm.orderType);
+      payload.amountCents = amountCents;
+      payload.iban = nullableText(transitionForm.iban);
+      payload.paymentReference = nullableText(transitionForm.paymentReference);
+      payload.invoiceNumber = nullableText(transitionForm.invoiceNumber);
+      payload.companyName = nullableText(transitionForm.companyName);
+    } else if (action === "markPaid") {
+      payload.accountId = nullableText(transitionForm.accountId);
+    } else if (action === "markReceived") {
+      payload.storageLocation = nullableText(transitionForm.storageLocation);
+    }
+    setMutating(true);
+    try {
+      await transitionOrder(order.id, payload);
+      setTransitionState(null);
+      setTransitionForm(null);
+      await loadAll();
+      flashNotice(`Order ${ORDER_ACTION_LABELS[action].toLowerCase()}.`);
+    } catch (err) {
+      setTransitionError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function handleExportCsv() {
+    setError(null);
+    try {
+      const csv = await exportOrdersCsv();
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `orders-${todayIsoDate()}.csv`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      flashNotice("Exported orders CSV.");
+    } catch (err) {
+      setError(toUserFacingError(err));
+    }
+  }
+
+  async function handleSaveResort() {
+    setCatalogError(null);
+    const name = resortDraft.name.trim();
+    if (!name) {
+      setCatalogError({
+        code: "invalid_input",
+        title: "Check the resort",
+        message: "Resort name is required.",
+        recoveryHint: null,
+        technicalDetails: null,
+      });
+      return;
+    }
+    const budgetCents = resortDraft.budget.trim()
+      ? parseAmountToCents(resortDraft.budget)
+      : 0;
+    if (budgetCents === null) {
+      setCatalogError({
+        code: "invalid_input",
+        title: "Check the budget",
+        message: "Budget must be a valid decimal amount (e.g. 3000,00).",
+        recoveryHint: null,
+        technicalDetails: null,
+      });
+      return;
+    }
+    try {
+      await upsertResort({ id: resortDraft.id, name, budgetCents });
+      setResortDraft({ id: null, name: "", budget: "" });
+      await loadAll();
+    } catch (err) {
+      setCatalogError(toUserFacingError(err));
+    }
+  }
+
+  async function handleDeleteResort(resortId: string) {
+    setCatalogError(null);
+    try {
+      await deleteResort(resortId);
+      if (resortFilter === resortId) setResortFilter("all");
+      await loadAll();
+    } catch (err) {
+      setCatalogError(toUserFacingError(err));
+    }
+  }
+
+  async function handleSaveAccount() {
+    setCatalogError(null);
+    const name = accountDraft.name.trim();
+    if (!name) {
+      setCatalogError({
+        code: "invalid_input",
+        title: "Check the account",
+        message: "Account name is required.",
+        recoveryHint: null,
+        technicalDetails: null,
+      });
+      return;
+    }
+    const balanceCents = accountDraft.balance.trim()
+      ? parseAmountToCents(accountDraft.balance)
+      : 0;
+    if (balanceCents === null) {
+      setCatalogError({
+        code: "invalid_input",
+        title: "Check the balance",
+        message: "Balance must be a valid decimal amount (e.g. 3298,00).",
+        recoveryHint: null,
+        technicalDetails: null,
+      });
+      return;
+    }
+    try {
+      await upsertAccount({ id: accountDraft.id, name, balanceCents });
+      setAccountDraft({ id: null, name: "", balance: "" });
+      await loadAll();
+    } catch (err) {
+      setCatalogError(toUserFacingError(err));
+    }
+  }
+
+  async function handleDeleteAccount(accountId: string) {
+    setCatalogError(null);
+    try {
+      await deleteAccount(accountId);
+      await loadAll();
+    } catch (err) {
+      setCatalogError(toUserFacingError(err));
+    }
+  }
+
+  async function handleSaveTemplate() {
+    setTemplateError(null);
+    const title = templateDraft.title.trim();
+    if (!title) {
+      setTemplateError("Title is required.");
+      return;
+    }
+    let quantity: number | null = null;
+    if (templateDraft.quantity.trim()) {
+      const parsed = Number(templateDraft.quantity.trim().replace(",", "."));
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        setTemplateError("Quantity must be a number greater than 0.");
+        return;
+      }
+      quantity = parsed;
+    }
+    let estimatedCostCents: number | null = null;
+    if (templateDraft.estimatedCost.trim()) {
+      estimatedCostCents = parseAmountToCents(templateDraft.estimatedCost);
+      if (estimatedCostCents === null || estimatedCostCents < 0) {
+        setTemplateError("Estimated cost must be a valid non-negative amount.");
+        return;
+      }
+    }
+    try {
+      await upsertStandardOrder({
+        id: null,
+        title,
+        quantity,
+        link: nullableText(templateDraft.link),
+        description: nullableText(templateDraft.description),
+        estimatedCostCents,
+        resortId: nullableText(templateDraft.resortId),
+        orderType: nullableText(templateDraft.orderType),
+      });
+      setTemplateDraft({
+        title: "",
+        quantity: "",
+        link: "",
+        description: "",
+        estimatedCost: "",
+        resortId: "",
+        orderType: "",
+      });
+      await loadAll();
+    } catch (err) {
+      setTemplateError(toUserFacingError(err).message);
+    }
+  }
+
+  async function handleDeleteTemplate(id: string) {
+    setTemplateError(null);
+    try {
+      await deleteStandardOrder(id);
+      await loadAll();
+    } catch (err) {
+      setTemplateError(toUserFacingError(err).message);
+    }
+  }
+
+  function orderFromTemplate(template: StandardOrder_Serialize) {
+    setOrderDraft({
+      ...emptyOrderDraft(),
+      title: template.title,
+      quantity:
+        typeof template.quantity === "number" ? String(template.quantity) : "",
+      link: template.link ?? "",
+      description: template.description ?? "",
+      estimatedCost:
+        typeof template.estimatedCostCents === "number"
+          ? formatCentsPlain(template.estimatedCostCents)
+          : "",
+      resortId: template.resortId ?? "",
+      orderType: template.orderType ?? "",
+    });
+    setOrderFormError(null);
+    setTemplatesOpen(false);
+  }
+
+  const sidebarNode = (
+    <div className="flex h-full flex-col">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-2.5">
+        <div>
+          <h2 className="mb-1 px-2 text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+            Status
+          </h2>
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              aria-pressed={statusFilter === "all"}
+              onClick={() => setStatusFilter("all")}
+              className={`relative flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                statusFilter === "all"
+                  ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>All orders</span>
+              <span className="mono-num text-[10px] text-[var(--text-muted)]">
+                {orders.length}
+              </span>
+            </button>
+            {STATUS_ORDER.map((status) => (
+              <button
+                key={status}
+                type="button"
+                aria-pressed={statusFilter === status}
+                onClick={() => setStatusFilter(status)}
+                className={`relative flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                  statusFilter === status
+                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[status]}`} />
+                  {ORDER_STATUS_LABELS[status]}
+                </span>
+                <span className="mono-num text-[10px] text-[var(--text-muted)]">
+                  {statusCount(status)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2">
+            <h2 className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+              Resorts
+            </h2>
+            {resortFilter !== "all" && (
+              <button
+                type="button"
+                onClick={() => setResortFilter("all")}
+                className="text-[10px] text-[var(--accent-text)] hover:underline"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <div className="space-y-0.5">
+            {resorts.length === 0 && (
+              <p className="px-2 text-[11px] text-[var(--text-muted)]">
+                No resorts yet.
+              </p>
+            )}
+            {resorts.map((resort) => (
+              <button
+                key={resort.id}
+                type="button"
+                aria-pressed={resortFilter === resort.id}
+                onClick={() =>
+                  setResortFilter((prev) => (prev === resort.id ? "all" : resort.id))
+                }
+                className={`relative flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                  resortFilter === resort.id
+                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Landmark
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                    strokeWidth={1.5}
+                  />
+                  <span className="truncate">{resort.name}</span>
+                </span>
+                <span className="mono-num shrink-0 text-[10px] text-[var(--text-muted)]">
+                  {resortCount(resort.id)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-1.5 border-t border-[var(--border-hairline)] p-2.5">
+        <button
+          type="button"
+          onClick={() => {
+            setTemplateError(null);
+            setTemplatesOpen(true);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
+          Standard orders
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setCatalogError(null);
+            setCatalogOpen(true);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
+          Budgets &amp; accounts
+        </button>
+      </div>
+      <div className="mono-num flex h-8 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
+        <span>{filteredOrders.length} shown</span>
+        <span>{orders.length} total</span>
+      </div>
+    </div>
+  );
+
+  const inspectorNode = quickChatInspector ? (
+    quickChatInspector
+  ) : selectedOrder ? (
+    <div className="flex h-full flex-col bg-[var(--bg-sidebar)]">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
+        <span className="text-xs font-medium text-[var(--text-primary)]">
+          Order details
+        </span>
+        <div className="flex items-center gap-0.5">
+          <IconButton
+            size="xs"
+            label="Edit order"
+            onClick={() => {
+              setOrderFormError(null);
+              setOrderDraft(draftFromOrder(selectedOrder));
+            }}
+          >
+            <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </IconButton>
+          <InlineDeleteConfirm
+            armed={deleteArmed}
+            onArm={() => setDeleteArmed(true)}
+            onCancel={() => setDeleteArmed(false)}
+            onConfirm={() => void handleDeleteOrder(selectedOrder.id)}
+            label="Delete order"
+            triggerIcon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            disabled={mutating}
+            compact
+            triggerLabel="Delete order"
+          />
+          <IconButton
+            size="xs"
+            label="Close inspector"
+            onClick={() => {
+              setSelectedOrderId(null);
+              onSetInspectorOpen(false);
+            }}
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </IconButton>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5">
+        <div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${STATUS_BADGE[selectedOrder.status]}`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[selectedOrder.status]}`}
+              />
+              {ORDER_STATUS_LABELS[selectedOrder.status]}
+            </span>
+            {selectedOrder.number && (
+              <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                #{selectedOrder.number}
+              </span>
+            )}
+          </div>
+          <h2 className="mt-2 text-sm font-medium text-[var(--text-primary)]">
+            {selectedOrder.title}
+          </h2>
+          <div className="mono-num mt-2 flex items-baseline gap-3">
+            <span className="text-base font-semibold text-[var(--text-primary)]">
+              {typeof selectedOrder.amountCents === "number"
+                ? formatCents(selectedOrder.amountCents)
+                : typeof selectedOrder.estimatedCostCents === "number"
+                  ? formatCents(selectedOrder.estimatedCostCents)
+                  : "No amount yet"}
+            </span>
+            {typeof selectedOrder.amountCents === "number" &&
+              typeof selectedOrder.estimatedCostCents === "number" && (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  est. {formatCents(selectedOrder.estimatedCostCents)}
+                </span>
+              )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {selectedOrder.status === "open" && (
+            <>
+              <button
+                type="button"
+                onClick={() => openTransition(selectedOrder, "approve")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              >
+                <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={() => openTransition(selectedOrder, "reject")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Reject
+              </button>
+            </>
+          )}
+          {selectedOrder.status === "approved" && (
+            <button
+              type="button"
+              onClick={() => openTransition(selectedOrder, "markOrdered")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              <ShoppingCart className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Mark ordered
+            </button>
+          )}
+          {selectedOrder.status === "ordered" && (
+            <button
+              type="button"
+              onClick={() => openTransition(selectedOrder, "markPaid")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              <CreditCard className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Mark paid
+            </button>
+          )}
+          {selectedOrder.status === "paid" && (
+            <button
+              type="button"
+              onClick={() => openTransition(selectedOrder, "markReceived")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              <ClipboardList className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Mark received
+            </button>
+          )}
+        </div>
+
+        <dl className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-hairline)] text-xs">
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--text-muted)]">Resort</dt>
+            <dd className="text-[var(--text-primary)]">
+              {selectedOrder.resortName ?? resortName(selectedOrder.resortId)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--text-muted)]">Quantity</dt>
+            <dd className="mono-num text-[var(--text-primary)]">
+              {typeof selectedOrder.quantity === "number"
+                ? selectedOrder.quantity
+                : "—"}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="text-[var(--text-muted)]">Created</dt>
+            <dd className="mono-num text-right text-[var(--text-primary)]">
+              {selectedOrder.createdDate ?? "—"}
+              {selectedOrder.creator ? ` · ${selectedOrder.creator}` : ""}
+            </dd>
+          </div>
+          {selectedOrder.approvedDate && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Approved</dt>
+              <dd className="mono-num text-right text-[var(--text-primary)]">
+                {selectedOrder.approvedDate}
+                {selectedOrder.approver ? ` · ${selectedOrder.approver}` : ""}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.rejectedDate && (
+            <div className="py-2">
+              <dt className="text-[var(--text-muted)]">Rejected</dt>
+              <dd className="mt-1 text-[var(--text-secondary)]">
+                <span className="mono-num">{selectedOrder.rejectedDate}</span>
+                {selectedOrder.approver ? ` · ${selectedOrder.approver}` : ""}
+                {selectedOrder.rejectionReason
+                  ? ` — ${selectedOrder.rejectionReason}`
+                  : ""}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.orderedDate && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Ordered</dt>
+              <dd className="mono-num text-right text-[var(--text-primary)]">
+                {selectedOrder.orderedDate}
+                {selectedOrder.orderer ? ` · ${selectedOrder.orderer}` : ""}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.orderType && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Order type</dt>
+              <dd className="text-[var(--text-primary)]">
+                {selectedOrder.orderType}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.paidDate && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Paid</dt>
+              <dd className="mono-num text-right text-[var(--text-primary)]">
+                {selectedOrder.paidDate}
+                {selectedOrder.payer ? ` · ${selectedOrder.payer}` : ""}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.accountId && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Account</dt>
+              <dd className="text-[var(--text-primary)]">
+                {selectedOrder.accountName ??
+                  accountName(selectedOrder.accountId)}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.receivedDate && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Received</dt>
+              <dd className="mono-num text-right text-[var(--text-primary)]">
+                {selectedOrder.receivedDate}
+                {selectedOrder.recipient ? ` · ${selectedOrder.recipient}` : ""}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.storageLocation && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Location</dt>
+              <dd className="text-[var(--text-primary)]">
+                {selectedOrder.storageLocation}
+              </dd>
+            </div>
+          )}
+          {selectedOrder.invoiceReceived && (
+            <div className="flex items-center justify-between py-2">
+              <dt className="text-[var(--text-muted)]">Invoice received</dt>
+              <dd className="mono-num text-[var(--text-primary)]">
+                {selectedOrder.invoiceReceived}
+              </dd>
+            </div>
+          )}
+        </dl>
+
+        {(selectedOrder.iban ||
+          selectedOrder.paymentReference ||
+          selectedOrder.invoiceNumber ||
+          selectedOrder.companyName) && (
+          <div>
+            <p className="mb-1.5 text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+              Payment details
+            </p>
+            <dl className="space-y-1.5 text-xs">
+              {selectedOrder.companyName && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[var(--text-muted)]">Company</dt>
+                  <dd className="text-right text-[var(--text-primary)]">
+                    {selectedOrder.companyName}
+                  </dd>
+                </div>
+              )}
+              {selectedOrder.invoiceNumber && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[var(--text-muted)]">Invoice no.</dt>
+                  <dd className="mono-num text-right text-[var(--text-primary)]">
+                    {selectedOrder.invoiceNumber}
+                  </dd>
+                </div>
+              )}
+              {selectedOrder.iban && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[var(--text-muted)]">IBAN</dt>
+                  <dd className="mono-num text-right break-all text-[var(--text-primary)]">
+                    {selectedOrder.iban}
+                  </dd>
+                </div>
+              )}
+              {selectedOrder.paymentReference && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[var(--text-muted)]">Reference</dt>
+                  <dd className="text-right text-[var(--text-primary)]">
+                    {selectedOrder.paymentReference}
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        )}
+
+        {(selectedOrder.description || selectedOrder.note) && (
+          <div className="space-y-2">
+            {selectedOrder.description && (
+              <div>
+                <p className="mb-1 text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+                  Description
+                </p>
+                <p className="text-xs whitespace-pre-wrap text-[var(--text-secondary)]">
+                  {selectedOrder.description}
+                </p>
+              </div>
+            )}
+            {selectedOrder.note && (
+              <div>
+                <p className="mb-1 text-[10px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+                  Note
+                </p>
+                <p className="text-xs whitespace-pre-wrap text-[var(--text-secondary)]">
+                  {selectedOrder.note}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {selectedOrder.link && (
+          <button
+            type="button"
+            onClick={() => {
+              if (/^https?:\/\//i.test(selectedOrder.link ?? "")) {
+                void openExternalUrl(selectedOrder.link!);
+              }
+            }}
+            className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left text-xs hover:bg-[var(--bg-elevated)]"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <ExternalLink
+                className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+                strokeWidth={1.5}
+              />
+              <span className="mono-num truncate text-[11px] text-[var(--text-primary)]">
+                {selectedOrder.link}
+              </span>
+            </span>
+          </button>
+        )}
+      </div>
+      <div className="mono-num flex h-8 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
+        <span className="truncate">
+          {ORDER_STATUS_LABELS[selectedOrder.status]}
+        </span>
+        <span>{selectedOrder.createdDate ?? "—"}</span>
+      </div>
+    </div>
+  ) : (
+    <InspectorEmptyPane
+      icon={ClipboardList}
+      title="Select an order"
+      description="Inspect lifecycle dates, payment details, and next actions here."
+      footerLeft="Bestellungen"
+      footerRight={`${filteredOrders.length} orders`}
+    />
+  );
+
+  const budgetsView = (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="mx-auto max-w-4xl space-y-6">
+        <section>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-medium text-[var(--text-primary)]">
+              Resort budgets
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setCatalogError(null);
+                setCatalogOpen(true);
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Edit resorts
+            </button>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {(summary?.resorts ?? []).map((resort) => {
+              const budget = resort.budgetCents ?? 0;
+              const spent = resort.spentCents ?? 0;
+              const projected = resort.projectedCents ?? 0;
+              const spentPct =
+                budget > 0 ? Math.min(100, Math.max(0, (spent / budget) * 100)) : 0;
+              const projectedPct =
+                budget > 0
+                  ? Math.min(100, Math.max(0, (projected / budget) * 100))
+                  : 0;
+              return (
+                <div
+                  key={resort.id}
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-[var(--text-primary)]">
+                      {resort.name}
+                    </h3>
+                    <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                      {formatCents(budget)}
+                    </span>
+                  </div>
+                  <div className="relative mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                    <div
+                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--accent)]/40"
+                      style={{ width: `${projectedPct}%` }}
+                    />
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded-full ${
+                        (resort.remainingCents ?? 0) < 0
+                          ? "bg-rose-500"
+                          : "bg-[var(--accent)]"
+                      }`}
+                      style={{ width: `${spentPct}%` }}
+                    />
+                  </div>
+                  <div className="mono-num mt-2 grid grid-cols-3 gap-2 text-[10px] text-[var(--text-muted)]">
+                    <div>
+                      <span className="block">Spent</span>
+                      <span className="text-[var(--text-primary)]">
+                        {formatCents(spent)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block">Projected</span>
+                      <span className="text-[var(--text-primary)]">
+                        {formatCents(projected)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block">Remaining</span>
+                      <span
+                        className={
+                          (resort.remainingCents ?? 0) < 0
+                            ? "text-rose-400"
+                            : "text-[var(--text-primary)]"
+                        }
+                      >
+                        {formatCents(resort.remainingCents)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {(summary?.resorts ?? []).length === 0 && (
+              <p className="text-xs text-[var(--text-muted)]">
+                No resort budgets yet. Use “Edit resorts” to add one.
+              </p>
+            )}
+          </div>
+        </section>
+
+        <section>
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-xs font-medium text-[var(--text-primary)]">
+              Accounts
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setCatalogError(null);
+                setCatalogOpen(true);
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <Wallet className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Edit accounts
+            </button>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {(summary?.accounts ?? []).map((account) => {
+              const balance = account.balanceCents ?? 0;
+              const spent = account.spentCents ?? 0;
+              const spentPct =
+                balance > 0
+                  ? Math.min(100, Math.max(0, (spent / balance) * 100))
+                  : 0;
+              return (
+                <div
+                  key={account.id}
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-[var(--text-primary)]">
+                      {account.name}
+                    </h3>
+                    <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                      {formatCents(balance)}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)]"
+                      style={{ width: `${spentPct}%` }}
+                    />
+                  </div>
+                  <div className="mono-num mt-2 flex justify-between text-[10px] text-[var(--text-muted)]">
+                    <span>
+                      Spent{" "}
+                      <span className="text-[var(--text-primary)]">
+                        {formatCents(spent)}
+                      </span>
+                    </span>
+                    <span>
+                      Available{" "}
+                      <span
+                        className={
+                          (account.availableCents ?? 0) < 0
+                            ? "text-rose-400"
+                            : "text-[var(--text-primary)]"
+                        }
+                      >
+                        {formatCents(account.availableCents)}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+            {(summary?.accounts ?? []).length === 0 && (
+              <p className="text-xs text-[var(--text-muted)]">
+                No accounts yet. Use “Edit accounts” to add one.
+              </p>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+
+  const counts = summary?.counts;
+
+  return (
+    <WorkspaceLayout
+      moduleId="orders"
+      headerLeft={
+        <h1 className="text-[13px] font-medium text-[var(--text-primary)]">
+          Bestellungen
+        </h1>
+      }
+      headerRight={
+        <div className="flex items-center gap-1">
+          <div className="relative mr-1">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+              strokeWidth={1.5}
+            />
+            <input
+              type="text"
+              aria-label="Search orders"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search orders…"
+              className="h-7 w-44 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] pr-6 pl-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            {!search && singleKeyEnabled && (
+              <Kbd className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2">
+                /
+              </Kbd>
+            )}
+          </div>
+          <div
+            role="toolbar"
+            aria-label="Order actions"
+            className="flex items-center gap-1"
+          >
+            <IconButton
+              label="Export orders CSV"
+              disabled={orders.length === 0}
+              onClick={() => void handleExportCsv()}
+            >
+              <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+            <IconButton label="Refresh orders" onClick={() => void loadAll()}>
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+                strokeWidth={1.5}
+              />
+            </IconButton>
+            <IconButton
+              label="New order"
+              tone="accent"
+              onClick={() => {
+                setOrderFormError(null);
+                setOrderDraft(emptyOrderDraft());
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+          </div>
+        </div>
+      }
+      sidebar={sidebarNode}
+      sidebarOpen={sidebarOpen}
+      onToggleSidebar={onToggleSidebar}
+      inspector={inspectorNode}
+      inspectorOpen={Boolean(quickChatInspector) || inspectorOpen}
+      onToggleInspector={onToggleInspector}
+      inspectorLabel={quickChatInspector ? "Quick chat" : "Order details"}
+      inspectorToggleLabel={quickChatInspector ? "Close quick chat" : undefined}
+      inspectorToggleShortcut={quickChatInspector ? QUICK_CHAT_SHORTCUT : undefined}
+      inspectorDefaultWidth={380}
+      banners={banners}
+    >
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {error && (
+          <div className="border-b border-[var(--border-hairline)] p-2.5">
+            <ErrorBanner error={error} onDismiss={() => setError(null)} />
+          </div>
+        )}
+        {notice && (
+          <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
+        )}
+
+        <div className="grid shrink-0 grid-cols-2 divide-y divide-[var(--border-hairline)] border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] sm:grid-cols-4 sm:divide-x sm:divide-y-0 lg:grid-cols-7">
+          <button
+            type="button"
+            onClick={() => {
+              setViewTab("orders");
+              setStatusFilter("all");
+            }}
+            className="px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <p className="text-[11px] font-medium text-[var(--text-muted)]">
+              Total orders
+            </p>
+            <p className="mono-num text-sm font-semibold text-[var(--text-primary)]">
+              {counts?.total ?? orders.length}
+            </p>
+          </button>
+          {(["open", "approved", "ordered", "paid", "received"] as const).map(
+            (status) => (
+              <button
+                key={status}
+                type="button"
+                onClick={() => {
+                  setViewTab("orders");
+                  setStatusFilter(status);
+                }}
+                className="px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <p className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[status]}`}
+                  />
+                  {ORDER_STATUS_LABELS[status]}
+                </p>
+                <p className="mono-num text-sm font-semibold text-[var(--text-primary)]">
+                  {counts?.[status] ?? statusCount(status)}
+                </p>
+              </button>
+            ),
+          )}
+          <div className="px-3 py-1.5">
+            <p className="text-[11px] font-medium text-[var(--text-muted)]">
+              Estimated total
+            </p>
+            <p className="mono-num text-sm font-semibold text-[var(--text-primary)]">
+              {formatCents(summary?.totalEstimatedCostCents ?? 0)}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-hairline)] px-3 py-1.5">
+          <button
+            type="button"
+            aria-pressed={viewTab === "orders"}
+            onClick={() => setViewTab("orders")}
+            className={`rounded-md px-2.5 py-1 text-xs ${
+              viewTab === "orders"
+                ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            Orders
+          </button>
+          <button
+            type="button"
+            aria-pressed={viewTab === "budgets"}
+            onClick={() => setViewTab("budgets")}
+            className={`rounded-md px-2.5 py-1 text-xs ${
+              viewTab === "budgets"
+                ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            Budgets
+          </button>
+          {loading && (
+            <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+              Loading…
+            </span>
+          )}
+        </div>
+
+        {viewTab === "budgets" ? (
+          budgetsView
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {filteredOrders.length === 0 ? (
+              <div className="flex h-full items-center justify-center p-8 text-center">
+                <div>
+                  <ClipboardList
+                    className="mx-auto h-7 w-7 text-[var(--text-muted)]"
+                    strokeWidth={1.5}
+                  />
+                  <p className="mt-2 text-xs font-medium text-[var(--text-primary)]">
+                    {orders.length === 0
+                      ? "No orders yet"
+                      : "No orders match these filters"}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                    {orders.length === 0
+                      ? "Create the first order request to get started."
+                      : "Try clearing the search or selecting another status."}
+                  </p>
+                  {orders.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOrderFormError(null);
+                        setOrderDraft(emptyOrderDraft());
+                      }}
+                      className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      New order
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {filteredOrders.map((order) => (
+                  <button
+                    key={order.id}
+                    type="button"
+                    onClick={() => selectOrder(order)}
+                    className={`flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] ${
+                      selectedOrderId === order.id
+                        ? "bg-[var(--bg-elevated)]"
+                        : ""
+                    }`}
+                  >
+                    <span className="mono-num w-8 shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {order.number ? `#${order.number}` : "—"}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                        {order.title}
+                      </span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--text-muted)]">
+                        <span>
+                          {order.creator ?? "Unknown requester"}
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {order.resortName ?? resortName(order.resortId)}
+                        </span>
+                        {order.createdDate && (
+                          <>
+                            <span>·</span>
+                            <span className="mono-num">{order.createdDate}</span>
+                          </>
+                        )}
+                      </span>
+                    </span>
+                    <span className="hidden shrink-0 text-right sm:block">
+                      <span className="mono-num block text-xs text-[var(--text-primary)]">
+                        {typeof order.amountCents === "number"
+                          ? formatCents(order.amountCents)
+                          : typeof order.estimatedCostCents === "number"
+                            ? `~${formatCents(order.estimatedCostCents)}`
+                            : "—"}
+                      </span>
+                    </span>
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${STATUS_BADGE[order.status]}`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[order.status]}`}
+                      />
+                      {ORDER_STATUS_LABELS[order.status]}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {orderDraft && (
+        <Modal
+          ariaLabel={orderDraft.id ? "Edit order" : "New order"}
+          onClose={() => setOrderDraft(null)}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleSaveOrder();
+            }}
+            className="flex max-h-[80vh] w-[min(720px,92vw)] flex-col"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                {orderDraft.id ? "Edit order" : "New order"}
+              </h2>
+              <IconButton
+                label="Close dialog"
+                size="xs"
+                onClick={() => setOrderDraft(null)}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </IconButton>
+            </div>
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+              {orderFormError && (
+                <ErrorBanner
+                  error={{
+                    code: "invalid_input",
+                    title: "Please check the order",
+                    message: orderFormError,
+                    recoveryHint: null,
+                    technicalDetails: null,
+                  }}
+                  onDismiss={() => setOrderFormError(null)}
+                />
+              )}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <Field id="order-title" label="Title">
+                    <input
+                      id="order-title"
+                      type="text"
+                      value={orderDraft.title}
+                      onChange={(event) =>
+                        setOrderDraft({ ...orderDraft, title: event.target.value })
+                      }
+                      className={inputClass}
+                      placeholder="What should be ordered?"
+                    />
+                  </Field>
+                </div>
+                <Field id="order-number" label="Order number">
+                  <input
+                    id="order-number"
+                    type="text"
+                    value={orderDraft.number}
+                    onChange={(event) =>
+                      setOrderDraft({ ...orderDraft, number: event.target.value })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="Auto"
+                  />
+                </Field>
+                <Field id="order-creator" label="Requested by">
+                  <input
+                    id="order-creator"
+                    type="text"
+                    value={orderDraft.creator}
+                    onChange={(event) =>
+                      setOrderDraft({ ...orderDraft, creator: event.target.value })
+                    }
+                    className={inputClass}
+                    placeholder="Name"
+                  />
+                </Field>
+                <Field id="order-created-date" label="Created date">
+                  <input
+                    id="order-created-date"
+                    type="date"
+                    value={orderDraft.createdDate}
+                    onChange={(event) =>
+                      setOrderDraft({
+                        ...orderDraft,
+                        createdDate: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                  />
+                </Field>
+                <Field id="order-resort" label="Resort">
+                  <select
+                    id="order-resort"
+                    value={orderDraft.resortId}
+                    onChange={(event) =>
+                      setOrderDraft({ ...orderDraft, resortId: event.target.value })
+                    }
+                    className={inputClass}
+                  >
+                    <option value="">No resort</option>
+                    {resorts.map((resort) => (
+                      <option key={resort.id} value={resort.id}>
+                        {resort.name}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field id="order-quantity" label="Quantity">
+                  <input
+                    id="order-quantity"
+                    type="text"
+                    inputMode="decimal"
+                    value={orderDraft.quantity}
+                    onChange={(event) =>
+                      setOrderDraft({ ...orderDraft, quantity: event.target.value })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="1"
+                  />
+                </Field>
+                <Field id="order-estimated" label="Estimated cost (EUR)">
+                  <input
+                    id="order-estimated"
+                    type="text"
+                    inputMode="decimal"
+                    value={orderDraft.estimatedCost}
+                    onChange={(event) =>
+                      setOrderDraft({
+                        ...orderDraft,
+                        estimatedCost: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="0,00"
+                  />
+                </Field>
+                <Field id="order-order-type" label="Order type">
+                  <input
+                    id="order-order-type"
+                    type="text"
+                    value={orderDraft.orderType}
+                    onChange={(event) =>
+                      setOrderDraft({
+                        ...orderDraft,
+                        orderType: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Online, Local, …"
+                  />
+                </Field>
+                <Field id="order-link" label="Link">
+                  <input
+                    id="order-link"
+                    type="text"
+                    value={orderDraft.link}
+                    onChange={(event) =>
+                      setOrderDraft({ ...orderDraft, link: event.target.value })
+                    }
+                    className={inputClass}
+                    placeholder="https://…"
+                  />
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field id="order-description" label="Description">
+                    <textarea
+                      id="order-description"
+                      value={orderDraft.description}
+                      onChange={(event) =>
+                        setOrderDraft({
+                          ...orderDraft,
+                          description: event.target.value,
+                        })
+                      }
+                      rows={2}
+                      className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      placeholder="Specs, supplier, or purpose"
+                    />
+                  </Field>
+                </div>
+                <div className="sm:col-span-2">
+                  <Field id="order-note" label="Internal note">
+                    <textarea
+                      id="order-note"
+                      value={orderDraft.note}
+                      onChange={(event) =>
+                        setOrderDraft({ ...orderDraft, note: event.target.value })
+                      }
+                      rows={2}
+                      className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </Field>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setOrderDraft(null)}
+                className="h-8 rounded-md border border-[var(--border-strong)] px-3 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={mutating}
+                className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                Save order
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {transitionState && transitionForm && (
+        <Modal
+          ariaLabel={ORDER_ACTION_LABELS[transitionState.action]}
+          onClose={() => {
+            setTransitionState(null);
+            setTransitionForm(null);
+          }}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleTransitionSubmit();
+            }}
+            className="w-[min(520px,92vw)]"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+              <div>
+                <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                  {ORDER_ACTION_LABELS[transitionState.action]}
+                </h2>
+                <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                  {transitionState.order.title}
+                </p>
+              </div>
+              <IconButton
+                label="Close dialog"
+                size="xs"
+                onClick={() => {
+                  setTransitionState(null);
+                  setTransitionForm(null);
+                }}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </IconButton>
+            </div>
+            <div className="space-y-3 p-4">
+              {transitionError && (
+                <ErrorBanner
+                  error={transitionError}
+                  onDismiss={() => setTransitionError(null)}
+                />
+              )}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field id="transition-actor" label={actorLabel(transitionState.action)}>
+                  <input
+                    id="transition-actor"
+                    type="text"
+                    value={transitionForm.actor}
+                    onChange={(event) =>
+                      setTransitionForm({
+                        ...transitionForm,
+                        actor: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Name"
+                  />
+                </Field>
+                <Field id="transition-date" label="Date">
+                  <input
+                    id="transition-date"
+                    type="date"
+                    value={transitionForm.date}
+                    onChange={(event) =>
+                      setTransitionForm({
+                        ...transitionForm,
+                        date: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                  />
+                </Field>
+                {transitionState.action === "reject" && (
+                  <div className="sm:col-span-2">
+                    <Field id="transition-reason" label="Rejection reason">
+                      <textarea
+                        id="transition-reason"
+                        rows={2}
+                        value={transitionForm.reason}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            reason: event.target.value,
+                          })
+                        }
+                        className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </Field>
+                  </div>
+                )}
+                {transitionState.action === "markOrdered" && (
+                  <>
+                    <Field id="transition-order-type" label="Order type">
+                      <input
+                        id="transition-order-type"
+                        type="text"
+                        value={transitionForm.orderType}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            orderType: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                        placeholder="Online, Local, …"
+                      />
+                    </Field>
+                    <Field id="transition-amount" label="Amount (EUR)">
+                      <input
+                        id="transition-amount"
+                        type="text"
+                        inputMode="decimal"
+                        value={transitionForm.amount}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            amount: event.target.value,
+                          })
+                        }
+                        className={`${inputClass} mono-num`}
+                        placeholder="0,00"
+                      />
+                    </Field>
+                    <Field id="transition-company" label="Company">
+                      <input
+                        id="transition-company"
+                        type="text"
+                        value={transitionForm.companyName}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            companyName: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                      />
+                    </Field>
+                    <Field id="transition-invoice-number" label="Invoice number">
+                      <input
+                        id="transition-invoice-number"
+                        type="text"
+                        value={transitionForm.invoiceNumber}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            invoiceNumber: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                      />
+                    </Field>
+                    <Field id="transition-iban" label="IBAN">
+                      <input
+                        id="transition-iban"
+                        type="text"
+                        value={transitionForm.iban}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            iban: event.target.value,
+                          })
+                        }
+                        className={`${inputClass} mono-num`}
+                      />
+                    </Field>
+                    <Field id="transition-reference" label="Payment reference">
+                      <input
+                        id="transition-reference"
+                        type="text"
+                        value={transitionForm.paymentReference}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            paymentReference: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                      />
+                    </Field>
+                  </>
+                )}
+                {transitionState.action === "markPaid" && (
+                  <div className="sm:col-span-2">
+                    <Field id="transition-account" label="Paid from account">
+                      <select
+                        id="transition-account"
+                        value={transitionForm.accountId}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            accountId: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                      >
+                        <option value="">No account</option>
+                        {accounts.map((account) => (
+                          <option key={account.id} value={account.id}>
+                            {account.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                )}
+                {transitionState.action === "markReceived" && (
+                  <div className="sm:col-span-2">
+                    <Field id="transition-location" label="Storage location">
+                      <input
+                        id="transition-location"
+                        type="text"
+                        value={transitionForm.storageLocation}
+                        onChange={(event) =>
+                          setTransitionForm({
+                            ...transitionForm,
+                            storageLocation: event.target.value,
+                          })
+                        }
+                        className={inputClass}
+                        placeholder="Shelf, box, room…"
+                      />
+                    </Field>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setTransitionState(null);
+                  setTransitionForm(null);
+                }}
+                className="h-8 rounded-md border border-[var(--border-strong)] px-3 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={mutating}
+                className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                {ORDER_ACTION_LABELS[transitionState.action]}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {catalogOpen && (
+        <Modal ariaLabel="Resorts and accounts" onClose={() => setCatalogOpen(false)}>
+          <div className="flex max-h-[80vh] w-[min(760px,94vw)] flex-col">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                Budgets &amp; accounts
+              </h2>
+              <IconButton
+                label="Close dialog"
+                size="xs"
+                onClick={() => setCatalogOpen(false)}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </IconButton>
+            </div>
+            <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
+              {catalogError && (
+                <ErrorBanner
+                  error={catalogError}
+                  onDismiss={() => setCatalogError(null)}
+                />
+              )}
+              <section>
+                <h3 className="mb-2 text-xs font-medium text-[var(--text-primary)]">
+                  Resorts
+                </h3>
+                <div className="space-y-1.5">
+                  {resorts.map((resort) => (
+                    <div
+                      key={resort.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
+                    >
+                      <span className="text-xs text-[var(--text-primary)]">
+                        {resort.name}
+                      </span>
+                      <span className="flex items-center gap-2">
+                        <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                          {formatCents(resort.budgetCents)}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Edit resort ${resort.name}`}
+                          onClick={() =>
+                            setResortDraft({
+                              id: resort.id,
+                              name: resort.name,
+                              budget: formatCentsPlain(resort.budgetCents),
+                            })
+                          }
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <Pencil className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete resort ${resort.name}`}
+                          onClick={() => void handleDeleteResort(resort.id)}
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleSaveResort();
+                  }}
+                  className="mt-2 grid gap-2 sm:grid-cols-[1fr_140px_auto]"
+                >
+                  <input
+                    type="text"
+                    aria-label="Resort name"
+                    value={resortDraft.name}
+                    onChange={(event) =>
+                      setResortDraft({ ...resortDraft, name: event.target.value })
+                    }
+                    className={inputClass}
+                    placeholder="Resort name"
+                  />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Resort budget"
+                    value={resortDraft.budget}
+                    onChange={(event) =>
+                      setResortDraft({ ...resortDraft, budget: event.target.value })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="Budget (EUR)"
+                  />
+                  <button
+                    type="submit"
+                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    {resortDraft.id ? "Update" : "Add resort"}
+                  </button>
+                  {resortDraft.id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setResortDraft({ id: null, name: "", budget: "" })
+                      }
+                      className="text-left text-[10px] text-[var(--accent-text)] hover:underline sm:col-span-3"
+                    >
+                      Cancel editing
+                    </button>
+                  )}
+                </form>
+              </section>
+
+              <section>
+                <h3 className="mb-2 text-xs font-medium text-[var(--text-primary)]">
+                  Accounts
+                </h3>
+                <div className="space-y-1.5">
+                  {accounts.map((account) => (
+                    <div
+                      key={account.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
+                    >
+                      <span className="text-xs text-[var(--text-primary)]">
+                        {account.name}
+                      </span>
+                      <span className="flex items-center gap-2">
+                        <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                          {formatCents(account.balanceCents)}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Edit account ${account.name}`}
+                          onClick={() =>
+                            setAccountDraft({
+                              id: account.id,
+                              name: account.name,
+                              balance: formatCentsPlain(account.balanceCents),
+                            })
+                          }
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <Pencil className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete account ${account.name}`}
+                          onClick={() => void handleDeleteAccount(account.id)}
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleSaveAccount();
+                  }}
+                  className="mt-2 grid gap-2 sm:grid-cols-[1fr_140px_auto]"
+                >
+                  <input
+                    type="text"
+                    aria-label="Account name"
+                    value={accountDraft.name}
+                    onChange={(event) =>
+                      setAccountDraft({
+                        ...accountDraft,
+                        name: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Account name"
+                  />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Account balance"
+                    value={accountDraft.balance}
+                    onChange={(event) =>
+                      setAccountDraft({
+                        ...accountDraft,
+                        balance: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="Balance (EUR)"
+                  />
+                  <button
+                    type="submit"
+                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    {accountDraft.id ? "Update" : "Add account"}
+                  </button>
+                  {accountDraft.id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAccountDraft({ id: null, name: "", balance: "" })
+                      }
+                      className="text-left text-[10px] text-[var(--accent-text)] hover:underline sm:col-span-3"
+                    >
+                      Cancel editing
+                    </button>
+                  )}
+                </form>
+              </section>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {templatesOpen && (
+        <Modal ariaLabel="Standard orders" onClose={() => setTemplatesOpen(false)}>
+          <div className="flex max-h-[80vh] w-[min(640px,94vw)] flex-col">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                Standard orders
+              </h2>
+              <IconButton
+                label="Close dialog"
+                size="xs"
+                onClick={() => setTemplatesOpen(false)}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </IconButton>
+            </div>
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+              {templateError && (
+                <ErrorBanner
+                  error={{
+                    code: "invalid_input",
+                    title: "Please check the template",
+                    message: templateError,
+                    recoveryHint: null,
+                    technicalDetails: null,
+                  }}
+                  onDismiss={() => setTemplateError(null)}
+                />
+              )}
+              <div className="space-y-1.5">
+                {templates.length === 0 && (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    No templates yet. Save recurring orders here for quick reuse.
+                  </p>
+                )}
+                {templates.map((template) => (
+                  <div
+                    key={template.id}
+                    className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {template.title}
+                      </p>
+                      <p className="mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {typeof template.quantity === "number"
+                          ? `${template.quantity} × `
+                          : ""}
+                        {typeof template.estimatedCostCents === "number"
+                          ? formatCents(template.estimatedCostCents)
+                          : "No estimate"}
+                        {template.resortId
+                          ? ` · ${resortName(template.resortId)}`
+                          : ""}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => orderFromTemplate(template)}
+                        className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        Use template
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete standard order ${template.title}`}
+                        onClick={() => void handleDeleteTemplate(template.id)}
+                        className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleSaveTemplate();
+                }}
+                className="space-y-2.5 rounded-md border border-[var(--border-hairline)] p-3"
+              >
+                <p className="text-[11px] font-medium text-[var(--text-muted)] uppercase">
+                  New template
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    aria-label="Template title"
+                    value={templateDraft.title}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        title: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Title"
+                  />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Template quantity"
+                    value={templateDraft.quantity}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        quantity: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="Quantity"
+                  />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Template estimated cost"
+                    value={templateDraft.estimatedCost}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        estimatedCost: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
+                    placeholder="Estimated cost (EUR)"
+                  />
+                  <select
+                    aria-label="Template resort"
+                    value={templateDraft.resortId}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        resortId: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                  >
+                    <option value="">No resort</option>
+                    {resorts.map((resort) => (
+                      <option key={resort.id} value={resort.id}>
+                        {resort.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="Template order type"
+                    value={templateDraft.orderType}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        orderType: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Order type"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Template link"
+                    value={templateDraft.link}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        link: event.target.value,
+                      })
+                    }
+                    className={inputClass}
+                    placeholder="Link"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                >
+                  Save template
+                </button>
+              </form>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </WorkspaceLayout>
+  );
+}
+
+function actorLabel(action: OrderAction): string {
+  switch (action) {
+    case "approve":
+      return "Approver";
+    case "reject":
+      return "Reviewer";
+    case "markOrdered":
+      return "Orderer";
+    case "markPaid":
+      return "Payer";
+    case "markReceived":
+      return "Recipient";
+  }
+}
+
