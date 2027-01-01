@@ -471,8 +471,55 @@ where
     Some(classify(&key))
 }
 
-pub(super) fn invoice_identity(vendor: Option<&str>, number: Option<&str>) -> Option<String> {
-    decision::invoice_key(vendor, number)
+/// Manually entered and pre-mail ledger rows may only record a number in
+/// their description. Avoid treating generic descriptions as invoice IDs.
+pub(super) fn description_identity(vendor: &str, description: &str) -> Option<String> {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?:invoice|rechnung)(?:s?[\s.-]*(?:number|nummer|no|nr)\.?)?[\s:\#-]+
+            ([a-z0-9][a-z0-9./_-]{0,79})(?:\s|[,;:·]|$)
+            | ^\s*\#?([a-z0-9][a-z0-9./_-]{0,79})\s*$",
+        )
+        .expect("ledger invoice reference")
+    });
+    for cap in NUMBER.captures_iter(description) {
+        let token = cap.get(1).or_else(|| cap.get(2))?;
+        let number = token.as_str().trim_end_matches('.');
+        if number.bytes().any(|c| c.is_ascii_digit()) {
+            return decision::invoice_key(Some(vendor), Some(number));
+        }
+    }
+    None
+}
+
+/// Shared by the preview assessment and the final transaction. Include
+/// legacy rows without rewriting descriptions or inferring supplier trust.
+pub(super) fn ledger_invoice_keys(
+    db: &Connection,
+    scope: &str,
+    exclude_id: Option<&str>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut query = db
+        .prepare(
+            "SELECT invoice_identity,vendor,description FROM finance_entries
+         WHERE account_scope=?1 AND kind='invoice' AND (?2 IS NULL OR id<>?2)",
+        )
+        .map_err(sqlite_err)?;
+    let mut rows = query
+        .query(params![scope, exclude_id])
+        .map_err(sqlite_err)?;
+    let mut keys = std::collections::HashSet::new();
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        if let Some(key) = row.get::<_, Option<String>>(0).map_err(sqlite_err)? {
+            keys.insert(key);
+        }
+        let vendor: String = row.get(1).map_err(sqlite_err)?;
+        let description: String = row.get(2).map_err(sqlite_err)?;
+        if let Some(key) = description_identity(&vendor, &description) {
+            keys.insert(key);
+        }
+    }
+    Ok(keys)
 }
 
 pub(super) fn active_mailbox_from_db(db: &Connection, scope: &str) -> Result<Option<String>> {

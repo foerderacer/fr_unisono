@@ -346,67 +346,15 @@ enum PdfSource {
     Pages { count: usize, possible_scan: bool },
 }
 
-// A scan may have a selectable letterhead or footer. Use the painted image
-// area, not the source pixel dimensions or the length of the header. Allow
-// small logos, but hold a page if images together cover over 5% of its area
-// or we cannot establish their size (including nested forms).
+// A small image can contain the final balance. Text extraction cannot
+// distinguish a logo from a settlement notice, even on an otherwise readable
+// page. Hold inline images and external objects (including nested forms).
 fn page_may_contain_scan(doc: &lopdf::Document, page: lopdf::ObjectId) -> lopdf::Result<bool> {
-    let dict = doc.get_dictionary(page)?;
     let content = lopdf::content::Content::decode(&doc.get_page_content(page)?)?;
-    let mut scale = 1.0_f64;
-    let mut saved = Vec::new();
-    let mut painted = 0.0;
-    for op in content.operations {
-        match op.operator.as_str() {
-            "q" => saved.push(scale),
-            "Q" => {
-                let Some(previous) = saved.pop() else {
-                    return Ok(true);
-                };
-                scale = previous;
-            }
-            "cm" => {
-                let [a, b, c, d, _, _] = op.operands.as_slice() else {
-                    return Ok(true);
-                };
-                scale *= (f64::from(a.as_float()?) * f64::from(d.as_float()?)
-                    - f64::from(b.as_float()?) * f64::from(c.as_float()?))
-                .abs();
-            }
-            "BI" | "ID" | "EI" => return Ok(true),
-            "Do" => {
-                let [name] = op.operands.as_slice() else {
-                    return Ok(true);
-                };
-                let xobject = dict
-                    .get_deref(b"Resources", doc)?
-                    .as_dict()?
-                    .get_deref(b"XObject", doc)?
-                    .as_dict()?
-                    .get_deref(name.as_name()?, doc)?
-                    .as_stream()?;
-                if xobject.dict.get_deref(b"Subtype", doc)?.as_name()? != b"Image" {
-                    return Ok(true);
-                }
-                painted += scale;
-            }
-            _ => (),
-        }
-    }
-    if painted == 0.0 {
-        return Ok(false);
-    }
-    let key = if dict.has(b"CropBox") {
-        b"CropBox".as_slice()
-    } else {
-        b"MediaBox"
-    };
-    let [x0, y0, x1, y1] = dict.get_deref(key, doc)?.as_array()?.as_slice() else {
-        return Ok(true);
-    };
-    let area =
-        f64::from(x1.as_float()? - x0.as_float()?) * f64::from(y1.as_float()? - y0.as_float()?);
-    Ok(!painted.is_finite() || !area.is_finite() || area <= 0.0 || painted > area * 0.05)
+    Ok(content
+        .operations
+        .iter()
+        .any(|op| matches!(op.operator.as_str(), "Do" | "BI" | "ID" | "EI")))
 }
 
 /// A broken or ambiguous attachment tree must never allow visible text or
@@ -457,6 +405,7 @@ fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
     // including direct dictionaries embedded in arrays and stream metadata.
     let mut pending = vec![doc.trailer.get(b"Root")?];
     let mut seen = std::collections::HashSet::new();
+    let mut has_raster = false;
     while let Some(object) = pending.pop() {
         let (id, object) = doc.dereference(object)?;
         if id.is_some_and(|id| !seen.insert(id)) {
@@ -471,6 +420,10 @@ fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
             }
             _ => continue,
         };
+        has_raster |= dict
+            .get_deref(b"Subtype", &doc)
+            .and_then(|s| s.as_name())
+            .is_ok_and(|s| s == b"Image");
         if dict.has(b"AF") {
             let associated = dict.get_deref(b"AF", &doc)?.as_array()?;
             if associated.is_empty() || files.len() + associated.len() > 512 {
@@ -499,9 +452,10 @@ fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
         if count == 0 || count > 500 || declared != count as i64 {
             return Err(Error::InvalidStream("Unverified PDF page count".into()));
         }
-        let possible_scan = pages
-            .values()
-            .any(|id| page_may_contain_scan(&doc, *id).unwrap_or(true));
+        let possible_scan = has_raster
+            || pages
+                .values()
+                .any(|id| page_may_contain_scan(&doc, *id).unwrap_or(true));
         return Ok(PdfSource::Pages {
             count,
             possible_scan,
@@ -1455,7 +1409,9 @@ mod tests {
         assert!(fields.incomplete_text || fields.scanned);
         assert_eq!(fields.payable_cents(), None);
         assert!(!assess(&fields, &history).auto_add);
-        for (transform, blocked) in [("500 0 0 700 40 40", true), ("60 0 0 25 40 40", false)] {
+        // The middle fixture occupies 3.8% of the page, enough for a
+        // rasterized "paid in full" strip below the selectable letterhead.
+        for transform in ["500 0 0 700 40 40", "500 0 0 38 40 660", "60 0 0 25 40 40"] {
             let mut with_header = doc.clone();
             let content = format!(
                 "BT /F1 12 Tf 40 780 Td (Example Parts GmbH) Tj ET q {transform} cm /Scan Do Q"
@@ -1468,8 +1424,9 @@ mod tests {
             with_header.save_to(&mut pdf).unwrap();
             let (fields, text) = parse_attachment("invoice.pdf", "", &pdf, "", "");
             assert!(text.contains("Example Parts GmbH"), "{text}");
-            assert_eq!(fields.incomplete_text, blocked);
-            assert_eq!(assess(&fields, &history).auto_add, !blocked);
+            assert!(fields.incomplete_text);
+            assert!(fields.payable_cents().is_none());
+            assert!(!assess(&fields, &history).auto_add);
         }
     }
 

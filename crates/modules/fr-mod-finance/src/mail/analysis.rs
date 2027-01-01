@@ -925,17 +925,11 @@ fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBu
 }
 
 fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
-    let mut history = decision::History::default();
     // Ledger entries provide duplicate keys only, never supplier/IBAN trust.
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT invoice_identity FROM finance_entries
-         WHERE account_scope=?1 AND kind='invoice' AND invoice_identity IS NOT NULL",
-    ) && let Ok(rows) = stmt.query_map([scope], |r| r.get::<_, String>(0))
-    {
-        for identity in rows.flatten() {
-            history.invoice_keys.insert(identity);
-        }
-    }
+    let mut history = decision::History {
+        invoice_keys: ledger_invoice_keys(db, scope, None).unwrap_or_default(),
+        ..Default::default()
+    };
     // Only explicitly accepted invoices in the active mailbox establish supplier
     // and bank-account trust, in deterministic date order.
     if let Ok(mut stmt) = db.prepare(

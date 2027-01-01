@@ -436,7 +436,10 @@ impl FinanceLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = conn.transaction().map_err(sqlite_err)?;
-        let mut invoice_identity = None;
+        let described = (req.kind == FinanceEntryKind::Invoice)
+            .then(|| mail::description_identity(&vendor, &description))
+            .flatten();
+        let mut invoice_identity = described.clone();
         if let Some((candidate, auto)) = candidate {
             // Resolve identity and check duplicates inside the same transaction;
             // manual acceptance before analysis must not bypass this check.
@@ -480,26 +483,8 @@ impl FinanceLedger {
                     ));
                 }
             }
-            let number = description
-                .split("Invoice ")
-                .nth(1)
-                .and_then(|s| s.split(" · ").next());
-            invoice_identity = stored.or_else(|| mail::invoice_identity(Some(&vendor), number));
-            if let Some(identity) = &invoice_identity {
-                let existing: i64 = transaction
-                    .query_row(
-                        "SELECT count(*) FROM finance_entries
-                         WHERE account_scope=?1 AND kind='invoice' AND invoice_identity=?2",
-                        params![account_scope, identity],
-                        |r| r.get(0),
-                    )
-                    .map_err(sqlite_err)?;
-                if existing > 0 {
-                    return Err(FrError::InvalidInput(
-                        "This invoice is already in the ledger.".into(),
-                    ));
-                }
-            } else {
+            invoice_identity = stored.or(invoice_identity);
+            if invoice_identity.is_none() {
                 let existing: i64 = transaction
                     .query_row(
                         "SELECT count(*) FROM finance_entries
@@ -523,6 +508,33 @@ impl FinanceLedger {
                 candidate,
                 decision,
             )?;
+        } else if req.kind == FinanceEntryKind::Invoice {
+            // Editing a linked invoice's description must not discard the
+            // document's original identifier. Manual entries follow their edits.
+            let linked: Option<String> = transaction
+                .query_row(
+                    "SELECT invoice_identity FROM finance_candidates
+                 WHERE scope=?1 AND entry_id=?2 AND invoice_identity IS NOT NULL",
+                    params![account_scope, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            invoice_identity = linked.or(invoice_identity);
+        }
+        if invoice_identity.is_some() {
+            // Repeat the check at save time, even when automatic verification
+            // ran before a teammate entered the same invoice manually.
+            let existing = mail::ledger_invoice_keys(&transaction, account_scope, Some(&id))?;
+            if invoice_identity
+                .iter()
+                .chain(described.iter())
+                .any(|key| existing.contains(key))
+            {
+                return Err(FrError::InvalidInput(
+                    "This invoice is already in the ledger.".into(),
+                ));
+            }
         }
         let created_raw: Option<String> = transaction
             .query_row(
@@ -540,6 +552,7 @@ impl FinanceLedger {
                    entry_date = excluded.entry_date,
                    status = excluded.status,
                    cloud_file_path = excluded.cloud_file_path,
+                   invoice_identity = excluded.invoice_identity,
                    updated_at = excluded.updated_at
                  WHERE account_scope = excluded.account_scope
                  RETURNING created_at",

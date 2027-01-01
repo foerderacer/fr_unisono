@@ -189,6 +189,89 @@ fn accepting_requires_a_valid_new_invoice_and_is_atomic() {
 }
 
 #[test]
+fn manual_and_legacy_invoices_block_duplicate_mail_saves_atomically() {
+    let key = decision::invoice_key(Some("Example GmbH"), Some("RE-101")).unwrap();
+    for text in [
+        "Invoice RE-101",
+        "Rechnung Nr. RE-101",
+        "Rechnungsnummer: RE101",
+        "Invoice #RE-101 · Parts",
+        "RE-101",
+    ] {
+        assert_eq!(
+            description_identity("Example GmbH", text).as_ref(),
+            Some(&key),
+            "{text}"
+        );
+    }
+    assert_eq!(description_identity("Example GmbH", "Parts for 2026"), None);
+    for legacy in [false, true] {
+        let ledger = FinanceLedger::open(":memory:").unwrap();
+        ledger.save_page("a", &login(), page(), false).unwrap();
+        let id = ledger.mail_review("a").unwrap().candidates[0].id.clone();
+        ledger.conn.lock().unwrap().execute(
+            "UPDATE finance_candidates SET analysis_state='done',invoice_identity=?2 WHERE id=?1",
+            params![id,key],
+        ).unwrap();
+        let mut input = UpsertFinanceEntryRequest {
+            id: None,
+            kind: FinanceEntryKind::Invoice,
+            vendor: "Example GmbH".into(),
+            description: "Invoice RE-101".into(),
+            category: "General".into(),
+            amount_cents: 11900,
+            currency: "EUR".into(),
+            entry_date: "2026-01-01".into(),
+            status: FinanceEntryStatus::Pending,
+            cloud_file_path: None,
+        };
+        let entry = ledger.upsert_entry("a", input.clone()).unwrap();
+        ledger.upsert_entry("b", input.clone()).unwrap();
+        if legacy {
+            ledger
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE finance_entries SET invoice_identity=NULL WHERE id=?1",
+                    [&entry.id],
+                )
+                .unwrap();
+        }
+        assert!(
+            ledger_invoice_keys(&ledger.conn.lock().unwrap(), "a", None)
+                .unwrap()
+                .contains(&key)
+        );
+        assert!(ledger.upsert_entry("a", input.clone()).is_err());
+        input.description = "Forwarded documents".into();
+        assert!(ledger.accept_invoice("a", &id, input.clone()).is_err());
+        assert!(
+            ledger
+                .save_entry("a", input.clone(), Some((&id, true)))
+                .is_err()
+        );
+        assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+        assert!(
+            ledger
+                .mail_review("a")
+                .unwrap()
+                .candidates
+                .iter()
+                .any(|c| c.id == id && c.label == InvoiceLabel::Unsorted)
+        );
+        let mut edit = input.clone();
+        edit.id = Some(entry.id);
+        edit.description = "Invoice RE-101".into();
+        ledger.upsert_entry("a", edit.clone()).unwrap();
+        edit.description = "Invoice RE-102".into();
+        ledger.upsert_entry("a", edit).unwrap();
+        ledger.accept_invoice("a", &id, input).unwrap();
+        assert_eq!(ledger.list_entries("a").unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn manual_acceptance_uses_stored_invoice_identity_not_subject_text() {
     let ledger = FinanceLedger::open(":memory:").unwrap();
     let mut batch = page();
