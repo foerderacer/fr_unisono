@@ -188,7 +188,17 @@ impl FinanceLedger {
             }
         }
         // Messages staged on body clues alone must be checked even without a document.
-        if !promoted && !item.body.trim().is_empty() {
+        let already_matched = || {
+            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM finance_candidates
+                 WHERE scope=?1 AND mailbox=?2 AND message_id=?3)",
+                params![scope, item.mailbox, item.message_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true)
+        };
+        if !promoted && !item.body.trim().is_empty() && !already_matched() {
             let (fields, document_text) =
                 document::from_email(&item.body, &item.sender, &item.subject);
             match should_promote(
@@ -608,17 +618,20 @@ impl FinanceLedger {
     pub fn cached_candidate_path(&self, scope: &str, candidate_id: &str) -> Result<String> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mailbox = super::active_mailbox_from_db(&db, scope)?;
+        let mailbox = mailbox.ok_or_else(|| invalid("Select a mailbox to open its documents."))?;
         let path: Option<String> = db
             .query_row(
                 "SELECT attachment_path FROM finance_candidates
-                 WHERE id=?1 AND scope=?2 AND (?3 IS NULL OR mailbox=?3) AND decision IS NULL",
-                params![candidate_id, scope, mailbox.as_deref()],
+                 WHERE id=?1 AND scope=?2 AND mailbox=?3 AND decision IS NULL AND attachment_path IS NOT NULL",
+                params![candidate_id, scope, mailbox],
                 |r| r.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
-        path.filter(|p| !p.is_empty())
-            .ok_or_else(|| FrError::InvalidInput("The cached attachment is not available.".into()))
+        drop(db);
+        let path = path.ok_or_else(|| invalid("The cached attachment is not available."))?;
+        let (validated, _) = validated_cache_file(&attachment_cache_dir()?, &path)?;
+        Ok(validated.to_string_lossy().into_owned())
     }
 
     pub(super) fn store_analysis(&self, scope: &str, candidate: &str, record: AnalysisRecord<'_>) {
@@ -668,6 +681,11 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 fn read_in_cache(root: &Path, raw: &str) -> Result<Vec<u8>> {
+    let (_, cloud) = validated_cache_file(root, raw)?;
+    Ok(block_on(LocalFsBackend::new(root).read(&cloud))?.0.to_vec())
+}
+
+fn validated_cache_file(root: &Path, raw: &str) -> Result<(PathBuf, CloudPath)> {
     let root = std::fs::canonicalize(root)?;
     let path = std::fs::canonicalize(raw)
         .map_err(|_| FrError::InvalidInput("The cached attachment is not available.".into()))?;
@@ -678,9 +696,8 @@ fn read_in_cache(root: &Path, raw: &str) -> Result<Vec<u8>> {
         .to_str()
         .filter(|s| !s.contains(['/', '\\']))
         .filter(|s| {
-            s.rsplit_once('.').is_some_and(|(_, ext)| {
-                matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "xml" | "txt")
-            })
+            s.rsplit_once('.')
+                .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "xml"))
         })
         .ok_or_else(|| FrError::InvalidInput("The cached attachment is not available.".into()))?;
     let backend = LocalFsBackend::new(&root);
@@ -691,7 +708,7 @@ fn read_in_cache(root: &Path, raw: &str) -> Result<Vec<u8>> {
             "The attachment is too large to preview here.".into(),
         ));
     }
-    Ok(block_on(backend.read(&cloud))?.0.to_vec())
+    Ok((path, cloud))
 }
 
 fn kind_label(kind: DocumentKind) -> &'static str {
@@ -708,17 +725,7 @@ fn kind_label(kind: DocumentKind) -> &'static str {
 }
 
 fn supported_attachments(attachments: &[Attachment]) -> Vec<&Attachment> {
-    let supported: Vec<&Attachment> = attachments
-        .iter()
-        .filter(|a| {
-            !a.id.is_empty()
-                && (a.name.to_lowercase().ends_with(".pdf")
-                    || a.name.to_lowercase().ends_with(".xml")
-                    || a.content_type.contains("pdf")
-                    || a.content_type.contains("xml"))
-        })
-        .collect();
-    supported
+    attachments.iter().filter(|a| a.is_document()).collect()
 }
 
 /// Returns Ok(true) when the inspected document should be promoted, Ok(false)
@@ -757,24 +764,15 @@ fn choose_attachment<'a>(
     preferred_id: Option<&str>,
 ) -> Option<&'a Attachment> {
     preferred_id
-        .and_then(|id| attachments.iter().find(|a| a.id == id))
+        .and_then(|id| attachments.iter().find(|a| a.id == id && a.is_document()))
         .or_else(|| best_attachment(attachments))
 }
 
-fn best_attachment(attachments: &[Attachment]) -> Option<&Attachment> {
-    let scored = |a: &Attachment| -> u8 {
-        let lower = a.name.to_lowercase();
-        let relevant = invoice_term(&lower);
-        let parsable = lower.ends_with(".pdf")
-            || lower.ends_with(".xml")
-            || a.content_type.contains("pdf")
-            || a.content_type.contains("xml");
-        u8::from(parsable) * 4 + u8::from(relevant) * 2 + u8::from(!a.id.is_empty())
-    };
+pub(super) fn best_attachment(attachments: &[Attachment]) -> Option<&Attachment> {
     attachments
         .iter()
-        .filter(|a| !a.id.is_empty())
-        .max_by_key(|a| scored(a))
+        .filter(|a| a.is_document())
+        .max_by_key(|a| invoice_term(&a.name))
 }
 
 fn attachment_cache_dir() -> Result<PathBuf> {
@@ -787,7 +785,16 @@ fn attachment_cache_dir() -> Result<PathBuf> {
 }
 
 fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBuf> {
-    let safe: String = name
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .ok_or_else(|| invalid("Unsupported attachment."))?;
+    let ext = ext.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "pdf" | "xml")
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(invalid("Unsupported attachment."));
+    }
+    let safe: String = stem
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -798,12 +805,7 @@ fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBu
         })
         .take(80)
         .collect();
-    let file = format!("{}_{}", id.chars().take(36).collect::<String>(), safe);
-    let file = if file.ends_with('.') || safe.is_empty() {
-        format!("{file}.bin")
-    } else {
-        file
-    };
+    let file = format!("{id}_{safe}.{ext}");
     let root = std::fs::canonicalize(dir)?;
     let existing = root.join(&file);
     if existing.exists() {
@@ -830,7 +832,8 @@ fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
     // and bank-account trust, in deterministic date order.
     if let Ok(mut stmt) = db.prepare(
         "SELECT c.sender,c.analysis_json,c.fingerprint FROM finance_candidates c
-         JOIN finance_mail_labels l ON l.candidate=c.id AND l.kind='accepted'
+         JOIN finance_mail_labels l ON l.candidate=c.id AND l.kind='accepted' AND l.invoice=1
+         JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=c.scope AND e.kind='invoice'
          WHERE c.scope=?1 AND c.mailbox=?2 ORDER BY c.received ASC,c.id",
     ) && let Ok(rows) = stmt.query_map(params![scope, mailbox], |r| {
         Ok((
@@ -1051,9 +1054,16 @@ mod tests {
                 };
                 let json = serde_json::to_string(&analysis).unwrap();
                 db.execute(
+                    "INSERT INTO finance_entries
+                     (id,account_scope,kind,vendor,description,category,amount_cents,currency,
+                      entry_date,status,created_at,updated_at)
+                     VALUES (?1,'a','invoice','Example GmbH','','General',23800,'EUR',?2,'pending',?2,?2)",
+                    params![id,received],
+                ).unwrap();
+                db.execute(
                     "INSERT INTO finance_candidates
-                     (id,scope,mailbox,message_id,sender,subject,received,reason,analysis_json)
-                     VALUES (?1,'a','box',?1,'Example GmbH','Rechnung',?2,'Attachment',?3)",
+                     (id,scope,mailbox,message_id,sender,subject,received,reason,analysis_json,entry_id,decision)
+                     VALUES (?1,'a','box',?1,'Example GmbH','Rechnung',?2,'Attachment',?3,?1,'entry')",
                     params![id, received, json],
                 )
                 .unwrap();
@@ -1096,6 +1106,10 @@ mod tests {
         assert!(decision::assess(&fields, &base).auto_add);
         fields.iban = Some(old_iban.into());
         assert!(!decision::assess(&fields, &base).auto_add);
+        ledger.delete_entry("a", "c-new").unwrap();
+        ledger.delete_entry("a", "c-old").unwrap();
+        let after = super::history(&ledger.conn.lock().unwrap(), "a", "box");
+        assert!(after.vendors.is_empty() && after.vendor_ibans.is_empty());
     }
 
     #[test]
@@ -1258,6 +1272,19 @@ Gesamtbetrag: 119.00 EUR";
             b"%PDF-1.4 sample"
         );
         assert!(read_in_cache(&root, outside.to_str().unwrap()).is_err());
+        let unsafe_file = root.join("Invoice.pdf.exe");
+        fs::write(&unsafe_file, b"example").unwrap();
+        assert!(validated_cache_file(&root, unsafe_file.to_str().unwrap()).is_err());
+        assert!(save_original(&root, "c1", "Invoice.pdf.exe", b"sample").is_err());
+        let long_name = format!("{}.exe.PDF", "a".repeat(76));
+        let path = save_original(&root, "c2", &long_name, b"%PDF-1.4").unwrap();
+        assert_eq!(path.extension().unwrap(), "pdf");
+        let disguised = Attachment {
+            id: "x".into(),
+            name: "Invoice.exe".into(),
+            content_type: "application/pdf".into(),
+        };
+        assert!(choose_attachment(&[disguised], Some("x")).is_none());
     }
 
     #[test]

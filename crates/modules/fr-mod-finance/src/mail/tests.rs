@@ -830,26 +830,65 @@ fn legacy_null_and_empty_attachment_ids_are_reconciled_before_unique_index() {
          );
          INSERT INTO finance_candidates VALUES
            ('c1','a','box','m1','s','Rechnung','2026-01-01','Body',NULL,NULL,NULL),
-           ('c2','a','box','m1','s','Rechnung','2026-01-01','Body',NULL,'','e1');
+           ('c2','a','box','m1','s','Rechnung','2026-01-01','Body','entry','','e1'),
+           ('c3','a','box','m2','s','Rechnung','2026-01-01','Body',NULL,NULL,NULL),
+           ('c4','a','box','m2','s','Rechnung','2026-01-01','Body','dismissed','',NULL);
          CREATE TABLE finance_mail_labels (
            candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
            invoice INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'ranking'
          );
-         INSERT INTO finance_mail_labels VALUES ('c2',1,'accepted');",
+         INSERT INTO finance_mail_labels VALUES ('c1',0,'ranking'),('c2',1,'accepted'),('c4',0,'ranking');",
     )
     .unwrap();
     drop(conn);
     let ledger = FinanceLedger::open(&path).unwrap();
     let review = ledger.mail_review("a").unwrap();
-    assert_eq!(review.candidates.len(), 1);
-    assert_eq!(review.candidates[0].label, InvoiceLabel::Invoice);
+    assert!(review.candidates.is_empty());
     let db = ledger.conn.lock().unwrap();
     let total: i64 = db
         .query_row("SELECT count(*) FROM finance_candidates", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(total, 1);
+    assert_eq!(total, 2);
     let entry_link: String = db
-        .query_row("SELECT entry_id FROM finance_candidates", [], |r| r.get(0))
+        .query_row("SELECT entry_id FROM finance_candidates c JOIN finance_mail_labels l ON l.candidate=c.id
+                   WHERE c.decision='entry' AND l.kind='accepted' AND l.invoice=1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(entry_link, "e1");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM finance_mail_labels", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn named_invoice_does_not_hide_a_second_neutral_attachment() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    let mut batch = page();
+    batch.messages.retain(|m| m.id == "two");
+    batch.messages[0].attachments.push(Attachment {
+        id: "neutral".into(),
+        name: "scan.pdf".into(),
+        content_type: "application/pdf".into(),
+    });
+    ledger.save_page("a", &login(), batch, false).unwrap();
+    let db = ledger.conn.lock().unwrap();
+    let json: String = db
+        .query_row(
+            "SELECT attachments_json FROM finance_mail_staging WHERE done=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let staged: Vec<Attachment> = serde_json::from_str(&json).unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].id, "neutral");
+    assert_eq!(
+        db.query_row("SELECT attachment_id FROM finance_candidates", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "att-1"
+    );
 }

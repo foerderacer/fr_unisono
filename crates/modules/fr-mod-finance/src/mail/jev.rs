@@ -183,12 +183,12 @@ pub(super) fn state_text(
     body: &str,
     document_text: &str,
 ) -> String {
-    let clean = |text: &str| redact_ibans(&limit(text, 10_000));
+    let clean = |text: &str| limit(&redact_ibans(text), 10_000);
     let summary = json!({
         "email": {
             "subject": clean(subject),
             "sender": clean(sender),
-            "message": redact_ibans(&limit(body, 3000)),
+            "message": limit(&redact_ibans(body), 3000),
         },
         "extracted": {
             "documentKind": fields.kind,
@@ -215,90 +215,66 @@ fn limit(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// Jev classifies document type and recipient only; strip bank account numbers.
-fn valid_iban_checksum(candidate: &str) -> bool {
-    let rearranged = format!("{}{}", &candidate[4..], &candidate[..4]);
-    let mut remainder = 0u32;
-    for c in rearranged.chars() {
-        if !c.is_ascii_alphanumeric() {
-            return false;
-        }
-        let value = if c.is_ascii_digit() {
-            c.to_digit(10).unwrap()
-        } else {
-            c.to_ascii_uppercase() as u32 - 'A' as u32 + 10
-        };
-        for digit in format!("{value:02}").chars() {
-            remainder = (remainder * 10 + digit.to_digit(10).unwrap()) % 97;
-        }
-    }
-    remainder == 1
-}
-
+/// Redact even mistyped bank details. Keep offsets in the original UTF-8
+/// string and merge overlapping matches, including consecutive identifiers.
 fn redact_ibans(text: &str) -> String {
-    let Ok(prefix) = regex::Regex::new(r"(?i)[A-Z]{2}\d{2}") else {
-        return text.to_owned();
-    };
-    let mut compact = String::new();
-    // One byte index per compact byte (not per char) for UTF-8-safe slicing.
-    let mut byte_indices = Vec::with_capacity(text.len() + 1);
-    for (idx, c) in text.char_indices() {
-        if !c.is_whitespace() {
-            for _ in 0..c.len_utf8() {
-                byte_indices.push(idx);
-            }
-            compact.push(c);
-        }
-    }
-    byte_indices.push(text.len());
-    let mut out = String::new();
+    let mut result = String::new();
     let mut last = 0;
-    for m in prefix.find_iter(&compact) {
-        let start = m.start();
-        if start < last {
+    for (start, first) in text.char_indices() {
+        if !first.is_ascii_alphabetic() {
             continue;
         }
-        let text_start = byte_indices[start];
-        if text[..text_start]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric())
+        let mut chars = text[start..]
+            .char_indices()
+            .filter(|(_, c)| !c.is_whitespace() && *c != '-')
+            .take_while(|(_, c)| c.is_ascii_alphanumeric());
+        let Some((_, a)) = chars.next() else { continue };
+        let Some((_, b)) = chars.next() else { continue };
+        if !b.is_ascii_alphabetic()
+            || !(0..2).all(|_| chars.next().is_some_and(|(_, c)| c.is_ascii_digit()))
         {
             continue;
         }
-        let mut matched = None;
-        let mut fallback = None;
-        for len in 11..=30 {
-            let end = start + 4 + len;
-            if end > compact.len()
-                || !compact[start + 4..end]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric())
-            {
-                continue;
-            }
-            let text_end = byte_indices[end];
-            let after_ok = text[text_end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric());
-            let candidate = &compact[start..end];
-            if valid_iban_checksum(candidate) {
-                matched = Some((text_start, text_end));
-                break;
-            }
-            if after_ok && fallback.is_none() {
-                fallback = Some((text_start, text_end));
-            }
+        // Do not mistake the end of "Rechnung 2026" for a country code.
+        // Still recognize compact IBANs adjacent to a label or another IBAN.
+        if start > last
+            && text[..start].ends_with(char::is_alphabetic)
+            && !text.as_bytes()[start..start + 4]
+                .iter()
+                .all(u8::is_ascii_alphanumeric)
+        {
+            continue;
         }
-        if let Some((s, e)) = matched.or(fallback) {
-            out.push_str(&text[last..s]);
-            out.push_str("[IBAN]");
-            last = e;
+        // Common local formats have a fixed width. Else mask conservatively
+        // through the international maximum, even if the checksum is wrong.
+        let width = match [a.to_ascii_uppercase(), b.to_ascii_uppercase()] {
+            ['D', 'E'] | ['G', 'B'] | ['I', 'E'] => 22,
+            ['A', 'T'] | ['L', 'U'] => 20,
+            ['C', 'H'] | ['L', 'I'] => 21,
+            ['B', 'E'] | ['D', 'K'] | ['F', 'I'] => 16,
+            ['N', 'L'] => 18,
+            ['F', 'R'] | ['I', 'T'] => 27,
+            ['P', 'L'] => 28,
+            ['E', 'S'] | ['S', 'E'] => 24,
+            _ => 34,
+        };
+        let mut end = start;
+        let mut length = 4;
+        for (i, _) in chars.take(width - 4) {
+            end = start + i + 1; // only ASCII alphanumerics
+            length += 1;
         }
+        if length < 15 || end <= last {
+            continue;
+        }
+        if start >= last {
+            result.push_str(&text[last..start]);
+            result.push_str("[IBAN]");
+        }
+        last = end;
     }
-    out.push_str(&text[last..]);
-    out
+    result.push_str(&text[last..]);
+    result
 }
 
 #[cfg(test)]
@@ -342,7 +318,7 @@ mod tests {
 
         let unicode = state_text(
             &super::super::document::InvoiceFields::default(),
-            "Gr??e f?r F?rdeRacer",
+            "Grüße für FördeRacer",
             "vendor@example.org",
             "Rechnung mit de89 3704 0044 0532 0130 00 und weiteren Angaben",
             "",
@@ -359,7 +335,7 @@ mod tests {
         };
         let state = state_text(
             &fields,
-            "Gr??e: de89 3704 0044 0532 0130 00 GmbH",
+            "Grüße: de89 3704 0044 0532 0130 00 GmbH",
             "de89 3704 0044 0532 0130 00",
             "",
             "",
@@ -368,6 +344,22 @@ mod tests {
             !state
                 .to_ascii_lowercase()
                 .contains("de89 3704 0044 0532 0130 00")
+        );
+    }
+
+    #[test]
+    fn masks_multiple_accounts_and_invalid_checksums_next_to_unicode() {
+        let description = "Rechnung 2026 für den Einkauf";
+        assert_eq!(redact_ibans(description), description);
+        assert_eq!(
+            redact_ibans("Grüße 🧾 de89 3704 0044 0532 0130 00 DE00370400440532013000€ und mehr"),
+            "Grüße 🧾 [IBAN] [IBAN]€ und mehr"
+        );
+        assert_eq!(redact_ibans("DE00370400440532013000€"), "[IBAN]€");
+        assert_eq!(redact_ibans("DE12ÄÖÜ"), "DE12ÄÖÜ");
+        assert_eq!(
+            redact_ibans("DE89370400440532013000GB82WEST12345698765432"),
+            "[IBAN][IBAN]"
         );
     }
 

@@ -483,7 +483,10 @@ fn from_xml(text: &str) -> InvoiceFields {
             matches!(
                 local_name(*n),
                 "PayableAmount"
+                    | "TaxInclusiveAmount"
                     | "TaxExclusiveAmount"
+                    | "NetTotalAmount"
+                    | "RoundingAmount"
                     | "TaxAmount"
                     | "GrandTotalAmount"
                     | "TaxBasisTotalAmount"
@@ -1175,6 +1178,11 @@ mod tests {
             <cbc:PayableAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">228.5</cbc:PayableAmount>
           </cac:LegalMonetaryTotal>
         </Invoice>"#;
+        let mixed = xml.replace("</cac:LegalMonetaryTotal>", r#"<TaxInclusiveAmount currencyID="USD">238.00</TaxInclusiveAmount></cac:LegalMonetaryTotal>"#);
+        let (conflict, _) =
+            parse_attachment("ubl.xml", "application/xml", mixed.as_bytes(), "", "");
+        assert!(conflict.currency_mismatch);
+        assert!(!super::super::decision::assess(&conflict, &Default::default()).auto_add);
         let (f, _) = parse_attachment("ubl.xml", "application/xml", xml.as_bytes(), "", "");
         assert_eq!(f.net_cents, Some(20000));
         assert_eq!(f.vat_cents, Some(3800));

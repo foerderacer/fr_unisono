@@ -71,6 +71,15 @@ pub(super) struct Attachment {
     pub content_type: String,
 }
 
+impl Attachment {
+    fn is_document(&self) -> bool {
+        !self.id.is_empty()
+            && self.name.rsplit_once('.').is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("xml")
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Message {
     pub id: String,
@@ -113,7 +122,7 @@ impl Message {
         if let Some(name) = self
             .attachments
             .iter()
-            .find(|f| invoice_term(&f.name))
+            .find(|f| f.is_document() && invoice_term(&f.name))
             .map(|f| f.name.as_str())
         {
             return Some(format!(
@@ -139,13 +148,7 @@ impl Message {
     /// Recall net for invoices whose wording never appears in the attachment name,
     /// subject or email body. Only local extraction decides whether to promote them.
     fn needs_content_check(&self) -> bool {
-        let document_attachment = self.attachments.iter().any(|a| {
-            !a.id.is_empty()
-                && (a.name.to_lowercase().ends_with(".pdf")
-                    || a.name.to_lowercase().ends_with(".xml")
-                    || a.content_type.contains("pdf")
-                    || a.content_type.contains("xml"))
-        });
+        let document_attachment = self.attachments.iter().any(Attachment::is_document);
         let body = self.body.to_lowercase();
         let financial_clue = body.contains('€')
             || body.contains("iban")
@@ -253,38 +256,37 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
-    conn.execute_batch("UPDATE finance_candidates SET attachment_id=NULL WHERE attachment_id='';")
-        .map_err(sqlite_err)?;
-    // Reconcile legacy NULL/'' duplicate rows while preserving labels and ledger links.
-    conn.execute_batch(
-        "UPDATE finance_mail_labels SET candidate = (
-             SELECT MIN(c2.id) FROM finance_candidates c2
-             WHERE c2.scope=c.scope AND c2.mailbox=c.mailbox AND c2.message_id=c.message_id
-               AND ifnull(c2.attachment_id,'')=ifnull(c.attachment_id,'')
-           )
+    // Prefer the complete linked invoice row over an arbitrary minimum ID.
+    // Copy at most one label if the survivor lacks one, then remove the losing
+    // labels explicitly (foreign key enforcement varies on older databases).
+    let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE candidate_merge AS
+           SELECT c.id, first_value(c.id) OVER (
+               PARTITION BY c.scope,c.mailbox,c.message_id,ifnull(c.attachment_id,'')
+               ORDER BY (e.id IS NOT NULL) DESC, (c.entry_id IS NOT NULL) DESC,
+                        (c.decision IS NOT NULL) DESC, coalesce(l.kind='accepted',0) DESC,
+                        (l.candidate IS NOT NULL) DESC, c.id
+           ) AS winner
            FROM finance_candidates c
-           WHERE finance_mail_labels.candidate=c.id
-             AND c.id NOT IN (
-               SELECT MIN(c3.id) FROM finance_candidates c3
-               GROUP BY c3.scope,c3.mailbox,c3.message_id,ifnull(c3.attachment_id,'')
-             );
-         UPDATE finance_candidates SET entry_id = (
-             SELECT d.entry_id FROM finance_candidates d
-             WHERE d.scope=finance_candidates.scope AND d.mailbox=finance_candidates.mailbox
-               AND d.message_id=finance_candidates.message_id
-               AND ifnull(d.attachment_id,'')=ifnull(finance_candidates.attachment_id,'')
-               AND d.id!=finance_candidates.id AND d.entry_id IS NOT NULL
-             LIMIT 1
-           )
-           WHERE entry_id IS NULL;
-         DELETE FROM finance_candidates WHERE id NOT IN (
-             SELECT MIN(c3.id) FROM finance_candidates c3
-             GROUP BY c3.scope,c3.mailbox,c3.message_id,ifnull(c3.attachment_id,'')
-         );
+           LEFT JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=c.scope
+           LEFT JOIN finance_mail_labels l ON l.candidate=c.id;
+         DELETE FROM candidate_merge WHERE id=winner;
+         INSERT OR IGNORE INTO finance_mail_labels(candidate,invoice,kind)
+           SELECT m.winner,l.invoice,l.kind FROM candidate_merge m
+           JOIN finance_mail_labels l ON l.candidate=m.id
+           ORDER BY (l.kind='accepted') DESC,m.id;
+         DELETE FROM finance_mail_labels WHERE candidate IN (SELECT id FROM candidate_merge);
+         DELETE FROM finance_candidates WHERE id IN (SELECT id FROM candidate_merge);
+         DROP TABLE candidate_merge;
+         UPDATE finance_candidates SET attachment_id=NULL WHERE attachment_id='';
+         UPDATE finance_candidates SET decision=entry_id
+           WHERE decision IS NULL AND entry_id IS NOT NULL;
          CREATE UNIQUE INDEX IF NOT EXISTS finance_candidate_identity
              ON finance_candidates(scope, mailbox, message_id, ifnull(attachment_id,''));",
     )
     .map_err(sqlite_err)?;
+    tx.commit().map_err(sqlite_err)?;
     // Migrate the legacy single last_mailbox key (scope\0mailbox) to per-account keys.
     let legacy_mailbox: Option<String> = conn
         .query_row(
@@ -328,7 +330,11 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
                  body TEXT, attachments_json TEXT, auto_added INTEGER NOT NULL DEFAULT 0,
                  invoice_identity TEXT, entry_id TEXT, analysis_next_try INTEGER
              );
-             INSERT INTO finance_candidates SELECT * FROM finance_candidates_old;
+             INSERT INTO finance_candidates
+             SELECT id,scope,mailbox,message_id,sender,subject,received,reason,decision,
+                    analysis_state,analysis_json,attachment_id,attachment_name,attachment_path,
+                    fingerprint,body,attachments_json,auto_added,invoice_identity,entry_id,analysis_next_try
+             FROM finance_candidates_old;
              CREATE TABLE finance_mail_labels_new (
                  candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
                  invoice INTEGER NOT NULL CHECK(invoice IN (0,1)),
@@ -739,7 +745,23 @@ impl FinanceLedger {
             let matches: Vec<&Attachment> = message
                 .attachments
                 .iter()
-                .filter(|a| invoice_term(&a.name))
+                .filter(|a| a.is_document() && invoice_term(&a.name))
+                .collect();
+            // A subject/body candidate analyzes the best document. With named
+            // matches, each named document already has a separate candidate.
+            let primary = if matches.is_empty() && message.reason().is_some() {
+                analysis::best_attachment(&message.attachments)
+            } else {
+                None
+            };
+            let remaining: Vec<_> = message
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.is_document()
+                        && !invoice_term(&a.name)
+                        && !primary.is_some_and(|p| p.id == a.id)
+                })
                 .collect();
             if !matches.is_empty() {
                 for att in matches {
@@ -790,15 +812,8 @@ impl FinanceLedger {
                 )
                 .map_err(sqlite_err)?;
             }
-            if message.needs_content_check()
-                && !tx
-                    .query_row(
-                        "SELECT 1 FROM finance_candidates
-                         WHERE scope=?1 AND mailbox=?2 AND message_id=?3",
-                        params![scope, mailbox, message.id],
-                        |_| Ok(()),
-                    )
-                    .is_ok()
+            if !remaining.is_empty()
+                || (message.reason().is_none() && message.needs_content_check())
             {
                 tx.execute(
                     "INSERT INTO finance_mail_staging
@@ -814,7 +829,7 @@ impl FinanceLedger {
                         message.subject,
                         message.received,
                         message.body.chars().take(4000).collect::<String>(),
-                        serde_json::to_string(&message.attachments).unwrap_or_default()
+                        serde_json::to_string(&remaining)?
                     ],
                 )
                 .map_err(sqlite_err)?;
