@@ -183,24 +183,30 @@ pub(super) fn state_text(
     body: &str,
     document_text: &str,
 ) -> String {
+    let clean = |text: &str| redact_ibans(&limit(text, 10_000));
     let summary = json!({
-        "email": { "subject": subject, "sender": sender, "message": limit(body, 3000) },
+        "email": {
+            "subject": clean(subject),
+            "sender": clean(sender),
+            "message": redact_ibans(&limit(body, 3000)),
+        },
         "extracted": {
             "documentKind": fields.kind,
             "structured": fields.structured,
-            "invoiceNumber": fields.invoice_number,
-            "vendor": fields.vendor,
-            "recipient": fields.recipient,
+            "invoiceNumber": fields.invoice_number.as_deref().map(clean),
+            "vendor": fields.vendor.as_deref().map(clean),
+            "recipient": fields.recipient.as_deref().map(clean),
             "net": fields.net_cents,
             "vat": fields.vat_cents,
             "gross": fields.gross_cents,
+            "prepaid": fields.prepaid_cents,
             "currency": fields.currency,
             "issueDate": fields.issue_date,
             "dueDate": fields.due_date,
         },
-        "documentText": limit(document_text, 10_000),
+        "documentText": clean(document_text),
     });
-    redact_ibans(&summary.to_string())
+    summary.to_string()
 }
 
 fn limit(text: &str, max: usize) -> String {
@@ -246,7 +252,7 @@ mod tests {
             &super::super::document::InvoiceFields::default(),
             "Rechnung",
             "vendor@example.org",
-            "IBAN de89 3704 0044 0532 0130 00",
+            "IBAN de89\n3704\n0044\n0532\n0130\n00",
             "Zahlung auf DE89370400440532013000",
         );
         assert!(

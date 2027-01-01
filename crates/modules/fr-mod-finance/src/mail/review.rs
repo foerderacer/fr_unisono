@@ -52,19 +52,27 @@ pub struct InvoiceCandidate {
     pub fields: Option<super::InvoiceFields>,
 }
 
-pub(super) fn label(db: &Connection, scope: &str, id: &str, label: InvoiceLabel) -> Result<()> {
+pub(super) fn label(
+    db: &Connection,
+    scope: &str,
+    mailbox: Option<&str>,
+    id: &str,
+    label: InvoiceLabel,
+) -> Result<()> {
     let count = if label == InvoiceLabel::Unsorted {
         db.execute(
             "DELETE FROM finance_mail_labels WHERE candidate IN
-                (SELECT id FROM finance_candidates WHERE scope=?1 AND id=?2 AND decision IS NULL)",
-            params![scope, id],
+                (SELECT id FROM finance_candidates
+                 WHERE scope=?1 AND (?2 IS NULL OR mailbox=?2) AND id=?3 AND decision IS NULL)",
+            params![scope, mailbox, id],
         )
     } else {
         db.execute(
             "INSERT INTO finance_mail_labels(candidate,invoice)
-                SELECT id,?3 FROM finance_candidates WHERE scope=?1 AND id=?2 AND decision IS NULL
+                SELECT id,?4 FROM finance_candidates
+                 WHERE scope=?1 AND (?2 IS NULL OR mailbox=?2) AND id=?3 AND decision IS NULL
              ON CONFLICT(candidate) DO UPDATE SET invoice=excluded.invoice",
-            params![scope, id, label == InvoiceLabel::Invoice],
+            params![scope, mailbox, id, label == InvoiceLabel::Invoice],
         )
     }
     .map_err(sqlite_err)?;
@@ -124,14 +132,18 @@ impl InvoiceCandidate {
     }
 }
 
-pub(super) fn queue(db: &Connection, scope: &str) -> Result<Vec<InvoiceCandidate>> {
+pub(super) fn queue(
+    db: &Connection,
+    scope: &str,
+    mailbox: Option<&str>,
+) -> Result<Vec<InvoiceCandidate>> {
     let mut query = db
         .prepare(
             "WITH examples AS (
              SELECT c.mailbox,lower(c.sender) AS sender_key,
                  sum(l.invoice) AS positive, sum(1-l.invoice) AS negative
              FROM finance_candidates c JOIN finance_mail_labels l ON l.candidate=c.id
-             WHERE c.scope=?1 AND instr(c.sender,'@')>1
+             WHERE c.scope=?1 AND (?2 IS NULL OR c.mailbox=?2) AND instr(c.sender,'@')>1
              GROUP BY c.mailbox,lower(c.sender)
          )
          SELECT c.id,c.sender,c.subject,c.received,c.reason,l.invoice,
@@ -139,12 +151,12 @@ pub(super) fn queue(db: &Connection, scope: &str) -> Result<Vec<InvoiceCandidate
          FROM finance_candidates c
          LEFT JOIN finance_mail_labels l ON l.candidate=c.id
          LEFT JOIN examples e ON e.mailbox=c.mailbox AND e.sender_key=lower(c.sender)
-         WHERE c.scope=?1 AND c.decision IS NULL
+         WHERE c.scope=?1 AND (?2 IS NULL OR c.mailbox=?2) AND c.decision IS NULL
          ORDER BY c.received DESC,c.id",
         )
         .map_err(sqlite_err)?;
     let mut ranked = query
-        .query_map([scope], |r| {
+        .query_map(params![scope, mailbox], |r| {
             let analysis_raw: Option<String> = r.get(8)?;
             let analysis: Option<super::StoredAnalysis> = analysis_raw
                 .as_deref()

@@ -205,6 +205,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("auto_added", "INTEGER NOT NULL DEFAULT 0"),
         ("invoice_identity", "TEXT"),
         ("entry_id", "TEXT"),
+        ("analysis_next_try", "INTEGER"),
     ] {
         if !columns.iter().any(|c| c == column) {
             conn.execute(
@@ -235,15 +236,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
-    if columns.iter().any(|c| c == "entry_id") {
-        conn.execute(
-            "UPDATE finance_candidates SET entry_id=decision
-             WHERE entry_id IS NULL AND length(decision)=36
-               AND decision GLOB '????????-????-????-????-????????????'",
-            [],
-        )
-        .map_err(sqlite_err)?;
-    }
+    // Backfill after the ALTER TABLE using the fresh schema (not the pre-migration list).
+    conn.execute(
+        "UPDATE finance_candidates SET entry_id=decision
+         WHERE entry_id IS NULL AND length(decision)=36
+           AND decision GLOB '????????-????-????-????-????????????'",
+        [],
+    )
+    .map_err(sqlite_err)?;
     if !staging_columns.iter().any(|c| c == "next_try") {
         conn.execute(
             "ALTER TABLE finance_mail_staging ADD COLUMN next_try INTEGER",
@@ -271,18 +271,43 @@ pub(super) fn invoice_identity(vendor: Option<&str>, number: Option<&str>) -> Op
     decision::invoice_key(vendor, number)
 }
 
+pub(super) fn active_mailbox_from_db(db: &Connection, scope: &str) -> Result<Option<String>> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT server,username FROM finance_mail WHERE scope=?1",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    Ok(row.map(|(server, username)| {
+        MailLogin {
+            server,
+            username,
+            password: String::new(),
+        }
+        .key(scope)
+    }))
+}
+
 fn invalid(message: &str) -> FrError {
     FrError::InvalidInput(message.into())
 }
 
-pub(super) fn resolve(conn: &Connection, scope: &str, id: &str, decision: &str) -> Result<()> {
+pub(super) fn resolve(
+    conn: &Connection,
+    scope: &str,
+    mailbox: Option<&str>,
+    id: &str,
+    decision: &str,
+) -> Result<()> {
     let count = conn
         .execute(
-            "UPDATE finance_candidates SET decision=?3
-        WHERE scope=?1 AND id=?2 AND decision IS NULL
+            "UPDATE finance_candidates SET decision=?4
+        WHERE scope=?1 AND (?2 IS NULL OR mailbox=?2) AND id=?3 AND decision IS NULL
           AND NOT EXISTS (SELECT 1 FROM finance_mail_labels
-            WHERE candidate=?2 AND (invoice=0 OR ?3='dismissed'))",
-            params![scope, id, decision],
+            WHERE candidate=?3 AND (invoice=0 OR ?4='dismissed'))",
+            params![scope, mailbox, id, decision],
         )
         .map_err(sqlite_err)?;
     if count == 0 {
@@ -356,6 +381,11 @@ impl MailLogin {
 }
 
 impl FinanceLedger {
+    pub(super) fn active_mailbox(&self, scope: &str) -> Result<Option<String>> {
+        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        active_mailbox_from_db(&db, scope)
+    }
+
     pub fn mail_review(&self, scope: &str) -> Result<MailReview> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut review = MailReview {
@@ -388,7 +418,8 @@ impl FinanceLedger {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        review.candidates = review::queue(&db, scope)?;
+        let mailbox = active_mailbox_from_db(&db, scope)?;
+        review.candidates = review::queue(&db, scope, mailbox.as_deref())?;
         Ok(review)
     }
 
@@ -424,12 +455,14 @@ impl FinanceLedger {
     pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {
         match action {
             MailAction::Label { id, label } => {
+                let mailbox = self.active_mailbox(scope)?;
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                review::label(&db, scope, &id, label)
+                review::label(&db, scope, mailbox.as_deref(), &id, label)
             }
             MailAction::Dismiss(id) => {
+                let mailbox = self.active_mailbox(scope)?;
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                resolve(&db, scope, &id, "dismissed")
+                resolve(&db, scope, mailbox.as_deref(), &id, "dismissed")
             }
             MailAction::Check => self.scan_inbox(scope, true),
             MailAction::SetJevKey(api_key) => {

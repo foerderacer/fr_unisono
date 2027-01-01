@@ -469,7 +469,8 @@ impl FinanceLedger {
                            AND (e.id IS NOT NULL OR (c.decision IN ('auto','entry')
                              AND EXISTS (SELECT 1 FROM finance_entries e2
                                WHERE e2.account_scope=?1 AND e2.kind='invoice'
-                                 AND e2.vendor=?4 AND e2.amount_cents=?5 AND e2.currency=?6)))",
+                                 AND e2.vendor=?4 AND e2.currency=?6
+                                 AND e2.amount_cents BETWEEN ?5 - 100 AND ?5 + 100)))",
                         params![
                             account_scope,
                             fp,
@@ -522,7 +523,14 @@ impl FinanceLedger {
                 }
             }
             let decision = if auto { "auto" } else { "entry" };
-            mail::resolve(&transaction, account_scope, candidate, decision)?;
+            let mailbox = mail::active_mailbox_from_db(&transaction, account_scope)?;
+            mail::resolve(
+                &transaction,
+                account_scope,
+                mailbox.as_deref(),
+                candidate,
+                decision,
+            )?;
         }
         let created_raw: Option<String> = transaction
             .query_row(

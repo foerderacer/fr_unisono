@@ -57,6 +57,8 @@ pub struct InvoiceFields {
     pub scanned: bool,
     pub has_text: bool,
     pub currency_mismatch: bool,
+    #[specta(type = Option<f64>)]
+    pub prepaid_cents: Option<i64>,
 }
 
 impl InvoiceFields {
@@ -426,10 +428,10 @@ fn from_xml(text: &str) -> InvoiceFields {
             .map(str::to_owned);
         let gross =
             child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
-        let prepaid = child_text(root, "PrepaidAmount")
-            .and_then(parse_cents)
-            .unwrap_or(0);
-        f.gross_cents = gross.map(|total| total - prepaid);
+        f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_cents);
+        // Validate net + VAT against the declared grand total, not the balance
+        // remaining after prepayment.
+        f.gross_cents = gross;
         f.net_cents = child_text(root, "TaxBasisTotalAmount")
             .or_else(|| child_text(root, "NetTotalAmount"))
             .and_then(parse_cents);
@@ -466,6 +468,7 @@ fn from_xml(text: &str) -> InvoiceFields {
                     | "GrandTotalAmount"
                     | "TaxBasisTotalAmount"
                     | "TaxTotalAmount"
+                    | "PrepaidAmount"
             )
         })
         .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
@@ -928,6 +931,21 @@ mod tests {
             "",
         );
         assert!(f.currency_mismatch);
+
+        let prepaid_xml = xml.replace(
+            "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount>",
+            "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount><ram:PrepaidAmount>10.00</ram:PrepaidAmount>",
+        );
+        let (f, _) = parse_attachment(
+            "xrechnung.xml",
+            "application/xml",
+            prepaid_xml.as_bytes(),
+            "",
+            "",
+        );
+        assert_eq!(f.gross_cents, Some(23800));
+        assert_eq!(f.prepaid_cents, Some(1000));
+        assert!(!f.currency_mismatch);
     }
 
     #[test]

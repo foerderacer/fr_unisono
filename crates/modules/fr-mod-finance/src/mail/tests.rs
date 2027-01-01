@@ -305,7 +305,7 @@ fn labeling_is_reversible_scoped_and_independent_of_ledger_approval() {
         .mail_action("a", change(InvoiceLabel::Other))
         .unwrap();
     assert_eq!(current(), InvoiceLabel::Other);
-    assert!(resolve(&ledger.conn.lock().unwrap(), "a", &first.id, "entry").is_err());
+    assert!(resolve(&ledger.conn.lock().unwrap(), "a", None, &first.id, "entry").is_err());
     ledger
         .mail_action("a", change(InvoiceLabel::Unsorted))
         .unwrap();
@@ -356,19 +356,29 @@ fn sender_examples_require_consensus_and_never_hide_messages() {
         ..login()
     };
     ledger.save_page("a", &other_login, batch(), false).unwrap();
-    assert_eq!(boosted(), 2);
-    mark(2, InvoiceLabel::Other);
+    // Switching mailboxes scopes the queue to the active mailbox; the first
+    // mailbox's sender examples no longer boost this queue.
     assert_eq!(boosted(), 0);
+    assert_eq!(queue().len(), 5);
+    // Labeling a candidate from the inactive mailbox is rejected.
+    assert!(
+        ledger
+            .mail_action(
+                "a",
+                MailAction::Label {
+                    id: items[2].id.clone(),
+                    label: InvoiceLabel::Other,
+                },
+            )
+            .is_err()
+    );
+    // Switching back restores the original mailbox's queue and labels.
+    ledger.save_page("a", &login(), batch(), false).unwrap();
+    mark(2, InvoiceLabel::Other);
     mark(0, InvoiceLabel::Other);
     mark(1, InvoiceLabel::Other);
-    assert_eq!(
-        queue()
-            .iter()
-            .filter(|c| c.reason.contains("other messages marked"))
-            .count(),
-        2
-    );
-    assert_eq!(queue().len(), 10);
+    assert_eq!(boosted(), 0);
+    assert_eq!(queue().len(), 5);
 }
 
 #[test]
@@ -558,6 +568,132 @@ fn pre_upgrade_candidates_are_deduplicated_by_fingerprint() {
         status: FinanceEntryStatus::Pending,
         cloud_file_path: None,
     };
-    assert!(ledger.accept_invoice("a", "c2", input).is_err());
+    assert!(ledger.accept_invoice("a", "c2", input.clone()).is_err());
+    // A one-cent correction on the same document must still be caught.
+    let mut corrected = input;
+    corrected.amount_cents = 11899;
+    assert!(ledger.accept_invoice("a", "c2", corrected).is_err());
     assert_eq!(ledger.list_entries("a").unwrap().len(), 1);
+}
+
+#[test]
+fn review_queue_and_actions_follow_the_active_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    let mut batch = page();
+    batch.messages = (0..2)
+        .map(|i| Message {
+            id: format!("msg-{i}"),
+            subject: "Rechnung 101".into(),
+            ..Default::default()
+        })
+        .collect();
+    let first = MailLogin {
+        server: "https://a.example.org".into(),
+        username: "team".into(),
+        password: String::new(),
+    }
+    .key("a");
+    let second = MailLogin {
+        server: "https://b.example.org".into(),
+        username: "team".into(),
+        password: String::new(),
+    }
+    .key("a");
+    {
+        let db = ledger.conn.lock().unwrap();
+        for (mailbox, msg) in [(first.as_str(), "msg-0"), (second.as_str(), "msg-1")] {
+            db.execute(
+                "INSERT INTO finance_candidates (id,scope,mailbox,message_id,sender,subject,received,reason)
+                 VALUES (?1,'a',?2,?3,'s','Rechnung 101','2026-01-01','Invoice wording in the subject')",
+                params![format!("c-{msg}"), mailbox, msg],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO finance_mail (scope,server,username,cursor,more,next_check)
+             VALUES ('a','https://a.example.org','team','',0,0)",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
+    // Labeling a candidate from the inactive mailbox must fail.
+    assert!(
+        ledger
+            .mail_action("a", MailAction::Dismiss("c-msg-1".into()),)
+            .is_err()
+    );
+    ledger
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE finance_mail SET server='https://b.example.org' WHERE scope='a'",
+            [],
+        )
+        .unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 1);
+    assert_eq!(review.candidates[0].id, "c-msg-1");
+    ledger
+        .mail_action("a", MailAction::Dismiss("c-msg-1".into()))
+        .unwrap();
+}
+
+#[test]
+fn jev_retry_state_skips_recent_failure_and_allows_later_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    {
+        let db = ledger.conn.lock().unwrap();
+        db.execute(
+            "INSERT INTO finance_candidates
+             (id,scope,mailbox,message_id,sender,subject,received,reason,analysis_state,analysis_next_try)
+             VALUES ('c1','a','box','m1','s','Rechnung','2026-01-01','Invoice wording','retry',unixepoch()+60)",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        ledger
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM finance_candidates
+             WHERE scope='a' AND mailbox='box' AND decision IS NULL
+               AND (analysis_state IS NULL OR (analysis_state='retry'
+                    AND (analysis_next_try IS NULL OR analysis_next_try <= unixepoch())))",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 0
+    );
+    ledger
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE finance_candidates SET analysis_next_try=unixepoch()-1 WHERE id='c1'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM finance_candidates
+             WHERE scope='a' AND mailbox='box' AND decision IS NULL
+               AND (analysis_state IS NULL OR (analysis_state='retry'
+                    AND (analysis_next_try IS NULL OR analysis_next_try <= unixepoch())))",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    );
 }

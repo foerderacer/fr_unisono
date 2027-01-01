@@ -522,6 +522,19 @@ impl FinanceLedger {
             },
         );
 
+        if jev_failed {
+            // Rate limits and transient API errors must be retried, not treated
+            // as a completed negative classification.
+            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db.execute(
+                "UPDATE finance_candidates
+                 SET analysis_state='retry',analysis_next_try=unixepoch()+60
+                 WHERE id=?1 AND scope=?2",
+                params![item.id, scope],
+            );
+            return None;
+        }
+
         if assessment.auto_add {
             let req = pending_entry_request(&item, &analysis.fields);
             match self.save_entry(scope, req, Some((&item.id, true))) {
@@ -904,7 +917,7 @@ fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanc
         vendor,
         description: description.chars().take(2000).collect(),
         category: "General".into(),
-        amount_cents: fields.gross_cents.unwrap_or(0),
+        amount_cents: fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0),
         currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
         entry_date: date,
         status: FinanceEntryStatus::Pending,
