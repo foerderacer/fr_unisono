@@ -43,6 +43,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install pinned Blood toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
+          pwsh -File "$env:TEMP\blood-install.ps1" -Version 0.0.30 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

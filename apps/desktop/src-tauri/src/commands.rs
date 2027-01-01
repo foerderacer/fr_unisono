@@ -19,6 +19,10 @@ use fr_mod_docs::{
 };
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
+use fr_mod_orders::{
+    Account, Order, OrdersSummary, Resort, StandardOrder, TransitionOrderRequest,
+    UpsertAccountRequest, UpsertOrderRequest, UpsertResortRequest, UpsertStandardOrderRequest,
+};
 use fr_nextcloud::{
     LoginPollResult, NextcloudConnectionStatus, UserAccountInfo, fetch_user_account_info,
     initiate_login_flow, normalize_server_url, poll_login_flow,
@@ -1842,6 +1846,233 @@ pub fn set_finance_folder(
         timestamp: Utc::now(),
     });
     Ok(build_overview(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Bestellungen (Orders) module commands
+// ---------------------------------------------------------------------------
+
+async fn run_orders_blocking<T, F>(task: F) -> Result<T, UserFacingError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> fr_core::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+        .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_orders(state: State<'_, AppState>) -> Result<Vec<Order>, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.list_orders(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_order(
+    state: State<'_, AppState>,
+    order_id: String,
+) -> Result<Order, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.get_order(&scope, &order_id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_order(
+    state: State<'_, AppState>,
+    input: UpsertOrderRequest,
+) -> Result<Order, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let order = run_orders_blocking(move || store.upsert_order(&scope, input)).await?;
+    state.events.publish(AppEvent::OrderChanged {
+        order_id: order.id.clone(),
+        timestamp: Utc::now(),
+    });
+    Ok(order)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_order(
+    state: State<'_, AppState>,
+    order_id: String,
+) -> Result<(), UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let id = order_id.clone();
+    run_orders_blocking(move || store.delete_order(&scope, &id)).await?;
+    state.events.publish(AppEvent::OrderChanged {
+        order_id,
+        timestamp: Utc::now(),
+    });
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn transition_order(
+    state: State<'_, AppState>,
+    order_id: String,
+    input: TransitionOrderRequest,
+) -> Result<Order, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    let order =
+        run_orders_blocking(move || store.transition_order(&scope, &order_id, input)).await?;
+    state.events.publish(AppEvent::OrderChanged {
+        order_id: order.id.clone(),
+        timestamp: Utc::now(),
+    });
+    Ok(order)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_orders_summary(
+    state: State<'_, AppState>,
+) -> Result<OrdersSummary, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.summary(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_orders_csv(state: State<'_, AppState>) -> Result<String, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.export_csv(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_resorts(state: State<'_, AppState>) -> Result<Vec<Resort>, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.list_resorts(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_resort(
+    state: State<'_, AppState>,
+    input: UpsertResortRequest,
+) -> Result<Resort, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.upsert_resort(&scope, input)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_resort(
+    state: State<'_, AppState>,
+    resort_id: String,
+) -> Result<(), UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.delete_resort(&scope, &resort_id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.list_accounts(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_account(
+    state: State<'_, AppState>,
+    input: UpsertAccountRequest,
+) -> Result<Account, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.upsert_account(&scope, input)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.delete_account(&scope, &account_id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_standard_orders(
+    state: State<'_, AppState>,
+) -> Result<Vec<StandardOrder>, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.list_standard_orders(&scope)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_standard_order(
+    state: State<'_, AppState>,
+    input: UpsertStandardOrderRequest,
+) -> Result<StandardOrder, UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.upsert_standard_order(&scope, input)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_standard_order(
+    state: State<'_, AppState>,
+    standard_order_id: String,
+) -> Result<(), UserFacingError> {
+    let store = state.orders_store.clone();
+    let scope = state
+        .require_active_account_scope()
+        .map_err(UserFacingError::from)?;
+    run_orders_blocking(move || store.delete_standard_order(&scope, &standard_order_id)).await
 }
 
 // ---------------------------------------------------------------------------

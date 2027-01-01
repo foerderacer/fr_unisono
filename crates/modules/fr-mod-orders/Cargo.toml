@@ -1,0 +1,30 @@
+[package]
+name = "fr-mod-orders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bestellungen (Orders) workspace module with a Blood domain core"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+directories.workspace = true
+fr-core.workspace = true
+fr-mcp.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+specta.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+# The workspace forbids `unsafe_code`. This crate needs one narrowly scoped FFI module to call
+# the compiled Blood core; keep `deny` here and `#[allow(unsafe_code)]` only on that module.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

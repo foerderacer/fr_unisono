@@ -1341,6 +1341,7 @@ dependencies = [
  "fr-mod-docs",
  "fr-mod-files",
  "fr-mod-finance",
+ "fr-mod-orders",
  "fr-mod-slicer",
  "fr-mod-talk",
  "fr-nextcloud",
@@ -1451,6 +1452,24 @@ dependencies = [
  "fr-core",
  "fr-mcp",
  "fr-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "specta",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "fr-mod-orders"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "directories",
+ "fr-core",
+ "fr-mcp",
  "rusqlite",
  "serde",
  "serde_json",

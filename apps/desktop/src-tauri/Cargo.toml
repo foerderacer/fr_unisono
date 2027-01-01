@@ -21,6 +21,7 @@ fr-mod-automation.workspace = true
 fr-mod-docs.workspace = true
 fr-mod-files.workspace = true
 fr-mod-finance.workspace = true
+fr-mod-orders.workspace = true
 fr-mod-slicer.workspace = true
 fr-mod-talk.workspace = true
 fr-nextcloud.workspace = true
