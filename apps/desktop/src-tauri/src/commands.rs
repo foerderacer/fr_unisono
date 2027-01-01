@@ -18,6 +18,7 @@ use fr_mod_docs::{
     normalize_docs_view_mode,
 };
 use fr_mod_files::{FileItemView, FilePreviewPayload, FilesService, MarkdownDocument};
+use fr_mod_finance::mail::{MailAction, MailReview};
 use fr_mod_finance::{FinanceCurrencySummary, FinanceEntry, UpsertFinanceEntryRequest};
 use fr_mod_orders::{
     Account, Order, OrdersSummary, Resort, StandardOrder, TransitionOrderRequest,
@@ -1738,6 +1739,59 @@ pub async fn push_workflow_to_nextcloud(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn finance_mail(
+    state: State<'_, AppState>,
+    action: Option<MailAction>,
+) -> Result<MailReview, UserFacingError> {
+    let ledger = state.finance_ledger.clone();
+    let scope = state.require_active_account_scope()?;
+    tokio::task::spawn_blocking(move || {
+        if let Some(action) = action {
+            ledger.mail_action(&scope, action)?;
+        }
+        ledger.mail_review(&scope)
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn finance_attachment_preview(
+    state: State<'_, AppState>,
+    candidate_id: String,
+) -> Result<String, UserFacingError> {
+    let ledger = state.finance_ledger.clone();
+    let scope = state.require_active_account_scope()?;
+    tokio::task::spawn_blocking(move || -> fr_core::Result<String> {
+        let bytes = ledger.read_candidate_attachment(&scope, &candidate_id)?;
+        Ok(BASE64.encode(bytes))
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn finance_open_original(
+    state: State<'_, AppState>,
+    candidate_id: String,
+) -> Result<(), UserFacingError> {
+    let ledger = state.finance_ledger.clone();
+    let scope = state.require_active_account_scope()?;
+    let path =
+        tokio::task::spawn_blocking(move || ledger.cached_candidate_path(&scope, &candidate_id))
+            .await
+            .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+            .map_err(UserFacingError::from)?;
+    tauri_plugin_opener::open_path(path, Option::<&str>::None)
+        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn list_finance_entries(
     state: State<'_, AppState>,
 ) -> Result<Vec<FinanceEntry>, UserFacingError> {
@@ -1756,15 +1810,19 @@ pub async fn list_finance_entries(
 pub async fn upsert_finance_entry(
     state: State<'_, AppState>,
     input: UpsertFinanceEntryRequest,
+    candidate_id: Option<String>,
 ) -> Result<FinanceEntry, UserFacingError> {
     let ledger = state.finance_ledger.clone();
     let scope = state
         .require_active_account_scope()
         .map_err(UserFacingError::from)?;
-    let entry = tokio::task::spawn_blocking(move || ledger.upsert_entry(&scope, input))
-        .await
-        .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
-        .map_err(UserFacingError::from)?;
+    let entry = tokio::task::spawn_blocking(move || match candidate_id {
+        Some(id) => ledger.accept_invoice(&scope, &id, input),
+        None => ledger.upsert_entry(&scope, input),
+    })
+    .await
+    .map_err(|err| UserFacingError::from(FrError::Other(err.to_string())))?
+    .map_err(UserFacingError::from)?;
     state.events.publish(AppEvent::FinanceEntryChanged {
         entry_id: entry.id.clone(),
         timestamp: Utc::now(),

@@ -6,15 +6,27 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
+curl = { version = "0.4.51", features = ["ntlm", "force-system-lib-on-osx"] }
 directories.workspace = true
 fr-core.workspace = true
 fr-mcp.workspace = true
 fr-storage.workspace = true
+keyring.workspace = true
+lopdf = "0.42"
+pdf-extract = "0.12"
+quick-xml.workspace = true
+regex.workspace = true
+roxmltree = "0.21"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 specta.workspace = true
+tokio.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

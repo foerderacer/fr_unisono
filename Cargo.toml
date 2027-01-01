@@ -38,8 +38,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
 percent-encoding = "2.3"
 quick-xml = "0.42"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "http2", "charset", "system-proxy"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -48,6 +49,7 @@ specta-typescript = "=0.0.15"
 subtle = "2.6"
 tauri = { version = "2", default-features = false, features = ["wry", "compression", "dynamic-acl", "x11", "dbus"] }
 tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }

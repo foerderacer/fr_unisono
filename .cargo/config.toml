@@ -1,0 +1,6 @@
+# curl-sys 0.4.91 compiles the NTLM sources for the ntlm feature but omits
+# libcurl's opt-in define. Windows builds bundle libcurl. macOS uses the OS library.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
+CFLAGS_aarch64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
+CFLAGS_i686_pc_windows_msvc = "-DCURL_ENABLE_NTLM"

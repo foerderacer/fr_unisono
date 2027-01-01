@@ -3,11 +3,13 @@ pub mod state;
 
 use std::sync::Arc;
 
+use fr_core::AppEvent;
 use fr_preview::MediaProxyServer;
 use specta_typescript::Typescript;
 #[cfg(not(debug_assertions))]
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 use tauri_specta::{Builder, collect_commands};
 use tracing_subscriber::EnvFilter;
 
@@ -63,6 +65,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync_workflows_from_nextcloud,
         commands::push_workflow_to_nextcloud,
         commands::list_finance_entries,
+        commands::finance_mail,
+        commands::finance_attachment_preview,
+        commands::finance_open_original,
         commands::upsert_finance_entry,
         commands::delete_finance_entry,
         commands::get_finance_summary,
@@ -141,7 +146,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
 
 fn is_allowed_app_navigation(url: &tauri::Url) -> bool {
     match url.scheme() {
-        "tauri" | "about" => true,
+        "tauri" | "about" | "blob" => true,
         "http" | "https" => matches!(
             (url.host_str(), url.port()),
             (Some("tauri.localhost"), None)
@@ -166,8 +171,17 @@ pub fn run() {
         )
         .try_init();
 
+    // Migrate legacy Finance data before AppState opens/creates the canonical DB.
+    let migration_error = match fr_mod_finance::FinanceLedger::migrate_legacy_data() {
+        Ok(()) => None,
+        Err(err) => {
+            tracing::error!("Could not migrate previous Finance data: {err}");
+            Some(format!(
+                "Your previous Finance data could not be migrated ({err}). Existing data was left untouched. Please restart the app to try again, or contact support if this keeps happening."
+            ))
+        }
+    };
     let builder = specta_builder();
-    let app_state = AppState::initialize();
 
     let nav_guard = tauri::plugin::Builder::<tauri::Wry>::new("nav-guard")
         .on_navigation(|_webview, url| is_allowed_app_navigation(url))
@@ -175,11 +189,19 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(nav_guard)
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(app_state)
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            if let Some(message) = migration_error {
+                let handle = app.handle().clone();
+                app.dialog().message(message).show(move |_| {
+                    handle.exit(0);
+                });
+                return Ok(());
+            }
+            app.manage(AppState::initialize());
             builder.mount_events(app);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -205,6 +227,55 @@ pub fn run() {
                         }
                         Err(err) => {
                             tracing::error!("Failed to start local MCP Server: {err}");
+                        }
+                    }
+                }
+            });
+
+            // Process at most one Inbox page per tick. Finance schedules the next
+            // check five minutes out once caught up, and pauses on login errors.
+            let mail_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let state = mail_handle.state::<AppState>();
+                    if let Ok(scope) = state.require_active_account_scope() {
+                        let ledger = state.finance_ledger.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || ledger.scan_inbox(&scope, false))
+                                .await;
+                        if !matches!(result, Ok(Ok(()))) {
+                            tracing::warn!("Could not update the Finance mail queue");
+                        }
+                    }
+                }
+            });
+
+            // Analyze a few Inbox candidates per tick: inspect attachments, ask Jev to classify,
+            // run local financial checks, and add high-confidence invoices as Pending.
+            let analysis_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let state = analysis_handle.state::<AppState>();
+                    if let Ok(scope) = state.require_active_account_scope() {
+                        let ledger = state.finance_ledger.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            // Recall net first, then normal analysis of queued/promoted candidates.
+                            let _ = ledger.recall_inbox(&scope, 4);
+                            ledger.analyze_inbox(&scope, 6)
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(added)) => {
+                                for entry_id in added {
+                                    state.events.publish(AppEvent::FinanceEntryChanged {
+                                        entry_id,
+                                        timestamp: chrono::Utc::now(),
+                                    });
+                                }
+                            }
+                            _ => tracing::warn!("Could not analyze Finance invoice candidates"),
                         }
                     }
                 }

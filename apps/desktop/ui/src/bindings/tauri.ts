@@ -59,7 +59,10 @@ export const commands = {
 	syncWorkflowsFromNextcloud: (options?: InvokeOptions) => __TAURI_INVOKE<WorkflowSyncReport_Serialize>("sync_workflows_from_nextcloud", undefined, options),
 	pushWorkflowToNextcloud: (workflowId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("push_workflow_to_nextcloud", { workflowId }, options),
 	listFinanceEntries: (options?: InvokeOptions) => __TAURI_INVOKE<FinanceEntry_Serialize[]>("list_finance_entries", undefined, options),
-	upsertFinanceEntry: (input: UpsertFinanceEntryRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FinanceEntry_Serialize>("upsert_finance_entry", { input }, options),
+	financeMail: (action: MailAction | null, options?: InvokeOptions) => __TAURI_INVOKE<MailReview_Serialize>("finance_mail", { action }, options),
+	financeAttachmentPreview: (candidateId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("finance_attachment_preview", { candidateId }, options),
+	financeOpenOriginal: (candidateId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("finance_open_original", { candidateId }, options),
+	upsertFinanceEntry: (input: UpsertFinanceEntryRequest_Deserialize, candidateId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FinanceEntry_Serialize>("upsert_finance_entry", { input, candidateId }, options),
 	deleteFinanceEntry: (entryId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_finance_entry", { entryId }, options),
 	getFinanceSummary: (options?: InvokeOptions) => __TAURI_INVOKE<FinanceCurrencySummary[]>("get_finance_summary", undefined, options),
 	exportFinanceCsv: (options?: InvokeOptions) => __TAURI_INVOKE<string>("export_finance_csv", undefined, options),
@@ -256,6 +259,8 @@ export type AppUpdateCheckResult_Serialize = {
 	message: string,
 };
 
+export type CheckStatus = "pass" | "warning" | "fail" | "info";
+
 export type CloudModelPayload = {
 	fileName: string,
 	dataBase64: string,
@@ -348,6 +353,8 @@ export type DocsSessionState_Serialize = {
 	activeTab: CloudPath | null,
 	recentFiles: RecentDoc[],
 };
+
+export type DocumentKind = "invoice" | "creditNote" | "reminder" | "cancellation" | "quotation" | "deliveryNote" | "orderConfirmation" | "other";
 
 /**  Opaque entity tag used for optimistic concurrency (`If-Match` / HTTP 412 conflict detection). */
 export type Etag = string;
@@ -548,6 +555,92 @@ export type ImportFormulasResult = {
 	formulas: FormulaEntry[],
 };
 
+export type InvoiceCandidate = InvoiceCandidate_Serialize | InvoiceCandidate_Deserialize;
+
+export type InvoiceCandidate_Deserialize = {
+	id: string,
+	sender: string,
+	subject: string,
+	received: string,
+	reason: string,
+	label: InvoiceLabel,
+	score?: number | null,
+	checks: InvoiceCheck[],
+	assessment?: string | null,
+	attachmentPath?: string | null,
+	attachmentName?: string | null,
+	body: string,
+	fields?: InvoiceFields_Deserialize | null,
+};
+
+export type InvoiceCandidate_Serialize = {
+	id: string,
+	sender: string,
+	subject: string,
+	received: string,
+	reason: string,
+	label: InvoiceLabel,
+	score: number | null,
+	checks: InvoiceCheck[],
+	assessment: string | null,
+	attachmentPath: string | null,
+	attachmentName: string | null,
+	body: string,
+	fields: InvoiceFields_Serialize | null,
+};
+
+export type InvoiceCheck = {
+	name: string,
+	status: CheckStatus,
+	detail: string,
+};
+
+export type InvoiceFields = InvoiceFields_Serialize | InvoiceFields_Deserialize;
+
+export type InvoiceFields_Deserialize = {
+	invoiceNumber?: string | null,
+	vendor?: string | null,
+	recipient?: string | null,
+	netCents?: number | null,
+	vatCents?: number | null,
+	grossCents?: number | null,
+	currency?: string | null,
+	issueDate?: string | null,
+	dueDate?: string | null,
+	iban?: string | null,
+	kind: DocumentKind,
+	structured: boolean,
+	scanned: boolean,
+	hasText: boolean,
+	currencyMismatch: boolean,
+	prepaidCents?: number | null,
+	duePayableCents?: number | null,
+	payableRoundingCents?: number | null,
+};
+
+export type InvoiceFields_Serialize = {
+	invoiceNumber: string | null,
+	vendor: string | null,
+	recipient: string | null,
+	netCents: number | null,
+	vatCents: number | null,
+	grossCents: number | null,
+	currency: string | null,
+	issueDate: string | null,
+	dueDate: string | null,
+	iban: string | null,
+	kind: DocumentKind,
+	structured: boolean,
+	scanned: boolean,
+	hasText: boolean,
+	currencyMismatch: boolean,
+	prepaidCents: number | null,
+	duePayableCents: number | null,
+	payableRoundingCents: number | null,
+};
+
+export type InvoiceLabel = "unsorted" | "invoice" | "other";
+
 /**  Returned on each Login Flow v2 poll tick. */
 export type LoginPollStatusResponse = LoginPollStatusResponse_Serialize | LoginPollStatusResponse_Deserialize;
 
@@ -568,6 +661,39 @@ export type LoginStartResponse = {
 	serverUrl: string,
 	loginUrl: string,
 	browserOpened: boolean,
+};
+
+export type MailAction = ({ connect: MailLogin }) & { dismiss?: never; label?: never; setJevKey?: never } | "check" | "disconnect" | ({ dismiss: string }) & { connect?: never; label?: never; setJevKey?: never } | ({ label: {
+	id: string,
+	label: InvoiceLabel,
+} }) & { connect?: never; dismiss?: never; setJevKey?: never } | ({ setJevKey: string }) & { connect?: never; dismiss?: never; label?: never } | "clearJevKey";
+
+export type MailLogin = {
+	server: string,
+	username: string,
+	password: string,
+};
+
+export type MailReview = MailReview_Serialize | MailReview_Deserialize;
+
+export type MailReview_Deserialize = {
+	username?: string | null,
+	lastCheck?: string | null,
+	more: boolean,
+	problem?: string | null,
+	autoAdded: number,
+	jevConnected: boolean,
+	candidates: InvoiceCandidate_Deserialize[],
+};
+
+export type MailReview_Serialize = {
+	username: string | null,
+	lastCheck: string | null,
+	more: boolean,
+	problem: string | null,
+	autoAdded: number,
+	jevConnected: boolean,
+	candidates: InvoiceCandidate_Serialize[],
 };
 
 /**  Markdown document opened for WYSIWYG / raw editing, including any unsaved local draft. */

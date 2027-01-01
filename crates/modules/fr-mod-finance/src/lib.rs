@@ -2,7 +2,9 @@
 //! invoices, receipts, and budgets linked to Nextcloud documents, RFC 4180 CSV export
 //! (with formula-injection neutralization), and `finance_*` MCP Server tools.
 
-use std::path::PathBuf;
+pub mod mail;
+
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -159,6 +161,8 @@ fn sqlite_err(err: rusqlite::Error) -> FrError {
 #[derive(Clone)]
 pub struct FinanceLedger {
     conn: Arc<Mutex<Connection>>,
+    mail_scan: Arc<Mutex<()>>,
+    analysis_scan: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for FinanceLedger {
@@ -172,6 +176,92 @@ impl FinanceLedger {
         let proj = ProjectDirs::from("de", "foerderacer", "FRUnisono")
             .ok_or_else(|| FrError::InvalidConfig("unable to resolve OS data directory".into()))?;
         Ok(proj.data_local_dir().join("finance.sqlite"))
+    }
+
+    /// One-time startup migration from FR Universal App development builds,
+    /// using SQLite's backup API for a consistent snapshot.
+    pub fn migrate_legacy_data() -> Result<()> {
+        let Some(legacy) = ProjectDirs::from("de", "foerderacer", "FRUniversalApp")
+            .map(|p| p.data_local_dir().join("finance.sqlite"))
+            .filter(|p| p.exists())
+        else {
+            return Ok(());
+        };
+        Self::migrate_legacy_from(&legacy, &Self::default_db_path()?)
+    }
+
+    /// Backs up `legacy` into `canonical` atomically; all cache work is completed
+    /// and verified before publishing the database so failures can retry cleanly.
+    pub fn migrate_legacy_from(legacy: &Path, canonical: &Path) -> Result<()> {
+        if canonical.exists() {
+            return Ok(());
+        }
+        let src = Connection::open_with_flags(legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_err)?;
+        let Some(parent) = canonical.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(parent)?;
+        let temp = parent.join(format!("finance.migrate-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        let mut dst = Connection::open(&temp).map_err(sqlite_err)?;
+        let result = rusqlite::backup::Backup::new(&src, &mut dst)
+            .and_then(|backup| {
+                backup.run_to_completion(100, std::time::Duration::from_millis(10), None)
+            })
+            .map_err(sqlite_err);
+        if let Err(err) = result {
+            drop(dst);
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        // Rewrite absolute paths to cached originals and copy them into the new
+        // cache root while the database is still unpublished.
+        let legacy_cache = legacy.parent().map(|p| p.join("invoice_attachments"));
+        let canonical_cache = canonical.parent().map(|p| p.join("invoice_attachments"));
+        if let (Some(from), Some(to)) = (legacy_cache, canonical_cache)
+            && from.is_dir()
+        {
+            let paths: Vec<String> = dst
+                .prepare(
+                    "SELECT attachment_path FROM finance_candidates WHERE attachment_path IS NOT NULL",
+                )
+                .map_err(sqlite_err)?
+                .query_map([], |r| r.get(0))
+                .map_err(sqlite_err)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(sqlite_err)?;
+            std::fs::create_dir_all(&to)?;
+            for old_path in paths {
+                // Prefer comparing the stored path against the canonical root
+                // (which keeps Windows \\?\ / UNC verbatim prefixes).
+                let from_canonical = std::fs::canonicalize(&from).unwrap_or_else(|_| from.clone());
+                let cleaned = old_path.trim_start_matches(r"\\?\");
+                let relative = Path::new(&old_path)
+                    .strip_prefix(&from_canonical)
+                    .or_else(|_| Path::new(&old_path).strip_prefix(&from))
+                    .or_else(|_| Path::new(cleaned).strip_prefix(&from))
+                    .map_err(|_| {
+                        FrError::Other(format!("unexpected legacy attachment path: {old_path}"))
+                    })?;
+                let new_path = to.join(relative);
+                std::fs::copy(&old_path, &new_path)?;
+                let updated = dst
+                    .execute(
+                        "UPDATE finance_candidates SET attachment_path=?1 WHERE attachment_path=?2",
+                        params![new_path.to_string_lossy().as_ref(), old_path],
+                    )
+                    .map_err(sqlite_err)?;
+                if updated == 0 {
+                    return Err(FrError::Other(
+                        "failed to update migrated attachment path".into(),
+                    ));
+                }
+            }
+        }
+        drop(dst);
+        std::fs::rename(&temp, canonical)?;
+        Ok(())
     }
 
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self> {
@@ -198,6 +288,7 @@ impl FinanceLedger {
                 entry_date TEXT NOT NULL,
                 status TEXT NOT NULL,
                 cloud_file_path TEXT,
+                invoice_identity TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -206,8 +297,25 @@ impl FinanceLedger {
             ",
         )
         .map_err(sqlite_err)?;
+        mail::initialize(&conn)?;
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(finance_entries)")
+            .map_err(sqlite_err)?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_err)?;
+        if !cols.iter().any(|c| c == "invoice_identity") {
+            conn.execute(
+                "ALTER TABLE finance_entries ADD COLUMN invoice_identity TEXT",
+                [],
+            )
+            .map_err(sqlite_err)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            mail_scan: Arc::default(),
+            analysis_scan: Arc::default(),
         })
     }
 
@@ -263,6 +371,15 @@ impl FinanceLedger {
         account_scope: &str,
         req: UpsertFinanceEntryRequest,
     ) -> Result<FinanceEntry> {
+        self.save_entry(account_scope, req, None)
+    }
+
+    fn save_entry(
+        &self,
+        account_scope: &str,
+        req: UpsertFinanceEntryRequest,
+        candidate: Option<(&str, bool)>,
+    ) -> Result<FinanceEntry> {
         let vendor = req.vendor.trim().to_owned();
         if vendor.is_empty() || vendor.chars().count() > MAX_VENDOR_LEN {
             return Err(FrError::InvalidInput(format!(
@@ -314,16 +431,117 @@ impl FinanceLedger {
             )));
         }
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let created_raw: Option<String> = conn
+        let transaction = conn.transaction().map_err(sqlite_err)?;
+        let described = (req.kind == FinanceEntryKind::Invoice)
+            .then(|| mail::description_identity(&vendor, &description))
+            .flatten();
+        let mut invoice_identity = described.clone();
+        if let Some((candidate, auto)) = candidate {
+            // Resolve identity and check duplicates inside the same transaction;
+            // manual acceptance before analysis must not bypass this check.
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT invoice_identity FROM finance_candidates WHERE id=?1 AND scope=?2",
+                    params![candidate, account_scope],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .flatten();
+            // Also reject the exact same document saved under a different subject
+            // when no invoice number could be extracted.
+            let fingerprint: Option<String> = transaction
+                .query_row(
+                    "SELECT fingerprint FROM finance_candidates WHERE id=?1 AND scope=?2",
+                    params![candidate, account_scope],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .flatten();
+            if let Some(fp) = &fingerprint {
+                let existing: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM finance_candidates c
+                         LEFT JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=?1
+                         WHERE c.scope=?1 AND c.fingerprint=?2 AND c.id!=?3
+                           AND (e.id IS NOT NULL OR (c.entry_id IS NULL AND c.decision IN ('auto','entry')
+                             AND EXISTS (SELECT 1 FROM finance_entries e2
+                               WHERE e2.account_scope=?1 AND e2.kind='invoice'
+                                 AND e2.kind='invoice')))",
+                        params![account_scope, fp, candidate],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if existing > 0 {
+                    return Err(FrError::InvalidInput(
+                        "This document is already in the ledger.".into(),
+                    ));
+                }
+            }
+            invoice_identity = stored.or(invoice_identity);
+            if invoice_identity.is_none() {
+                let existing: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM finance_entries
+                         WHERE account_scope=?1 AND kind='invoice' AND vendor=?2 AND description=?3",
+                        params![account_scope, vendor, description],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err)?;
+                if existing > 0 {
+                    return Err(FrError::InvalidInput(
+                        "This invoice is already in the ledger.".into(),
+                    ));
+                }
+            }
+            let decision = if auto { "auto" } else { "entry" };
+            let mailbox = mail::active_mailbox_from_db(&transaction, account_scope)?;
+            mail::resolve(
+                &transaction,
+                account_scope,
+                mailbox.as_deref(),
+                candidate,
+                decision,
+            )?;
+        } else if req.kind == FinanceEntryKind::Invoice {
+            // Editing a linked invoice's description must not discard the
+            // document's original identifier. Manual entries follow their edits.
+            let linked: Option<String> = transaction
+                .query_row(
+                    "SELECT invoice_identity FROM finance_candidates
+                 WHERE scope=?1 AND entry_id=?2 AND invoice_identity IS NOT NULL",
+                    params![account_scope, id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            invoice_identity = linked.or(invoice_identity);
+        }
+        if invoice_identity.is_some() {
+            // Repeat the check at save time, even when automatic verification
+            // ran before a teammate entered the same invoice manually.
+            let existing = mail::ledger_invoice_keys(&transaction, account_scope, Some(&id))?;
+            if invoice_identity
+                .iter()
+                .chain(described.iter())
+                .any(|key| existing.contains(key))
+            {
+                return Err(FrError::InvalidInput(
+                    "This invoice is already in the ledger.".into(),
+                ));
+            }
+        }
+        let created_raw: Option<String> = transaction
             .query_row(
                 "INSERT INTO finance_entries
                  (id, account_scope, kind, vendor, description, category, amount_cents, currency,
-                  entry_date, status, cloud_file_path, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                  entry_date, status, cloud_file_path, invoice_identity, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                    kind = excluded.kind,
                    vendor = excluded.vendor,
@@ -334,6 +552,7 @@ impl FinanceLedger {
                    entry_date = excluded.entry_date,
                    status = excluded.status,
                    cloud_file_path = excluded.cloud_file_path,
+                   invoice_identity = excluded.invoice_identity,
                    updated_at = excluded.updated_at
                  WHERE account_scope = excluded.account_scope
                  RETURNING created_at",
@@ -349,6 +568,7 @@ impl FinanceLedger {
                     entry_date,
                     req.status.as_db(),
                     cloud_file_path.as_ref().map(CloudPath::as_str),
+                    invoice_identity,
                     now.to_rfc3339(),
                     now.to_rfc3339(),
                 ],
@@ -362,6 +582,15 @@ impl FinanceLedger {
                 "finance entry '{id}' does not belong to the active account"
             )));
         };
+        if let Some((candidate, _)) = candidate.as_ref() {
+            transaction
+                .execute(
+                    "UPDATE finance_candidates SET entry_id=?1 WHERE id=?2 AND scope=?3",
+                    params![id, candidate, account_scope],
+                )
+                .map_err(sqlite_err)?;
+        }
+        transaction.commit().map_err(sqlite_err)?;
         let created_at = DateTime::parse_from_rfc3339(&created_str)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or(now);
@@ -803,5 +1032,34 @@ mod tests {
         let csv2 = ledger.export_csv("https://cloud.example|alice").unwrap();
         assert!(csv2.contains("\"'+SUM(A1:A2)\""));
         assert!(csv2.contains("\"'-12.50\""));
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::FinanceLedger;
+
+    #[test]
+    fn failed_migration_leaves_canonical_absent_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.sqlite");
+        let canonical = dir.path().join("canonical/finance.sqlite");
+        // Invalid SQLite file makes the backup fail.
+        std::fs::write(&legacy, b"not a sqlite database").unwrap();
+        assert!(FinanceLedger::migrate_legacy_from(&legacy, &canonical).is_err());
+        assert!(!canonical.exists());
+
+        // Replace with a valid legacy database and retry.
+        std::fs::remove_file(&legacy).unwrap();
+        let conn = rusqlite::Connection::open(&legacy).unwrap();
+        conn.execute_batch("CREATE TABLE sample (id INTEGER); INSERT INTO sample VALUES (7);")
+            .unwrap();
+        drop(conn);
+        FinanceLedger::migrate_legacy_from(&legacy, &canonical).unwrap();
+        let conn = rusqlite::Connection::open(&canonical).unwrap();
+        let value: i64 = conn
+            .query_row("SELECT id FROM sample", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
     }
 }

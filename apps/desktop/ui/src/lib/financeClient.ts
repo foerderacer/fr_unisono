@@ -3,6 +3,7 @@ import {
   commands,
   type FinanceCurrencySummary,
   type FinanceEntry_Serialize,
+  type MailAction,
   type UpsertFinanceEntryRequest_Deserialize,
   type WorkspaceOverview_Serialize,
 } from "../bindings/tauri";
@@ -29,9 +30,27 @@ export async function listFinanceEntries(): Promise<FinanceEntry_Serialize[]> {
 
 export async function upsertFinanceEntry(
   input: UpsertFinanceEntryRequest_Deserialize,
+  candidateId: string | null = null,
 ): Promise<FinanceEntry_Serialize> {
   if (!isTauri()) requireDesktop("Saving Finance entries");
-  return commands.upsertFinanceEntry(input);
+  return commands.upsertFinanceEntry(input, candidateId);
+}
+
+export async function financeMail(action: MailAction | null = null) {
+  if (!isTauri()) requireDesktop("Checking invoice mail");
+  return commands.financeMail(action);
+}
+
+/** Returns base64-encoded bytes of the active account's cached attachment. */
+export async function financeAttachmentPreview(candidateId: string): Promise<string> {
+  if (!isTauri()) requireDesktop("Previewing invoice attachments");
+  return commands.financeAttachmentPreview(candidateId);
+}
+
+/** Opens the validated cached original in the system viewer. */
+export async function financeOpenOriginal(candidateId: string): Promise<void> {
+  if (!isTauri()) requireDesktop("Opening invoice attachments");
+  await commands.financeOpenOriginal(candidateId);
 }
 
 export async function deleteFinanceEntry(entryId: string): Promise<void> {
