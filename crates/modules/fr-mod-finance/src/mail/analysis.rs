@@ -608,27 +608,13 @@ impl FinanceLedger {
 
     /// Resolve the cached original path for a candidate belonging to `scope`.
     pub fn cached_candidate_path(&self, scope: &str, candidate_id: &str) -> Result<String> {
-        let (server, username): (String, String) = {
-            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            db.query_row(
-                "SELECT server,username FROM finance_mail WHERE scope=?1",
-                [scope],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(sqlite_err)?
-        };
-        let mailbox = MailLogin {
-            server,
-            username,
-            password: String::new(),
-        }
-        .key(scope);
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mailbox = super::active_mailbox_from_db(&db, scope)?;
         let path: Option<String> = db
             .query_row(
                 "SELECT attachment_path FROM finance_candidates
-                 WHERE id=?1 AND scope=?2 AND mailbox=?3 AND decision IS NULL",
-                params![candidate_id, scope, mailbox],
+                 WHERE id=?1 AND scope=?2 AND (?3 IS NULL OR mailbox=?3) AND decision IS NULL",
+                params![candidate_id, scope, mailbox.as_deref()],
                 |r| r.get(0),
             )
             .optional()
@@ -821,9 +807,13 @@ fn save_original(dir: &Path, id: &str, name: &str, data: &[u8]) -> Result<PathBu
         file
     };
     let root = std::fs::canonicalize(dir)?;
+    let existing = root.join(&file);
+    if existing.exists() {
+        return Ok(existing);
+    }
     let cloud = CloudPath::parse(&format!("/{file}"))?;
     block_on(LocalFsBackend::new(&root).create_new(&cloud, Bytes::copy_from_slice(data)))?;
-    Ok(root.join(file))
+    Ok(existing)
 }
 
 fn history(db: &Connection, scope: &str, mailbox: &str) -> decision::History {
@@ -930,9 +920,10 @@ fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanc
         vendor,
         description: description.chars().take(2000).collect(),
         category: "General".into(),
-        amount_cents: fields
-            .due_payable_cents
-            .unwrap_or_else(|| fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)),
+        amount_cents: fields.due_payable_cents.unwrap_or_else(|| {
+            fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)
+                + fields.payable_rounding_cents.unwrap_or(0)
+        }),
         currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
         entry_date: date,
         status: FinanceEntryStatus::Pending,

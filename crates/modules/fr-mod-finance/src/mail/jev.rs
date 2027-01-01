@@ -201,6 +201,7 @@ pub(super) fn state_text(
             "gross": fields.gross_cents,
             "prepaid": fields.prepaid_cents,
             "duePayable": fields.due_payable_cents,
+            "payableRounding": fields.payable_rounding_cents,
             "currency": fields.currency,
             "issueDate": fields.issue_date,
             "dueDate": fields.due_date,
@@ -216,12 +217,43 @@ fn limit(text: &str, max: usize) -> String {
 
 /// Jev classifies document type and recipient only; strip bank account numbers.
 fn redact_ibans(text: &str) -> String {
-    let Ok(re) =
-        regex::Regex::new(r"(?i)\b[A-Z]{2}\d{2}(?:\s*[A-Z0-9]{4}){2,7}(?:\s*[A-Z0-9]{1,4})?\b")
-    else {
+    let Ok(re) = regex::Regex::new(r"(?i)[A-Z]{2}\d{2}[A-Z0-9]{11,30}") else {
         return text.to_owned();
     };
-    re.replace_all(text, "[IBAN]").into_owned()
+    let mut compact = String::new();
+    let mut indices = Vec::with_capacity(text.len() + 1);
+    for (idx, c) in text.char_indices() {
+        if !c.is_whitespace() {
+            compact.push(c);
+            indices.push(idx);
+        }
+    }
+    indices.push(text.len());
+    let mut out = String::new();
+    let mut last = 0;
+    for m in re.find_iter(&compact) {
+        let start = indices[m.start()];
+        let end = indices[m.end()];
+        if start < last {
+            continue;
+        }
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !before_ok || !after_ok {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str("[IBAN]");
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -253,7 +285,7 @@ mod tests {
             &super::super::document::InvoiceFields::default(),
             "Rechnung",
             "vendor@example.org",
-            "IBAN de89\r\n  3704\r\n  0044\r\n  0532\r\n  0130\r\n  00",
+            "IBAN de89 3\r\n704 0044 0532\r\n  0130 00",
             "Zahlung auf DE89370400440532013000",
         );
         assert!(

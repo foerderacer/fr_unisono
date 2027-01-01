@@ -768,3 +768,42 @@ fn disconnect_keeps_retained_queue_scoped_to_the_last_mailbox() {
     assert_eq!(review.candidates.len(), 1);
     assert_eq!(review.candidates[0].subject, "Rechnung 2");
 }
+
+#[test]
+fn table_rebuild_preserves_labels_and_foreign_key_with_foreign_keys_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE finance_candidates (
+             id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+             message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+             received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
+             UNIQUE(scope, mailbox, message_id)
+         );
+         CREATE TABLE finance_mail_labels (
+             candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
+             invoice INTEGER NOT NULL CHECK(invoice IN (0,1))
+         );
+         INSERT INTO finance_candidates VALUES
+             ('c1','a','box','m1','s','Rechnung','2026-01-01','Attachment',NULL);
+         INSERT INTO finance_mail_labels VALUES ('c1',1);",
+    )
+    .unwrap();
+    drop(conn);
+    let ledger = FinanceLedger::open(&path).unwrap();
+    let db = ledger.conn.lock().unwrap();
+    let labels: i64 = db
+        .query_row("SELECT count(*) FROM finance_mail_labels", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(labels, 1);
+    let fk: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='finance_mail_labels'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(fk.contains("REFERENCES finance_candidates(id)"));
+}

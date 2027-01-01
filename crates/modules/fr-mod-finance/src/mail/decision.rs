@@ -137,7 +137,8 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
     }
     if let Some(due) = fields.due_payable_cents {
         let prepaid = fields.prepaid_cents.unwrap_or(0);
-        let expected = fields.gross_cents.map(|gross| gross - prepaid);
+        let rounding = fields.payable_rounding_cents.unwrap_or(0);
+        let expected = fields.gross_cents.map(|gross| gross - prepaid + rounding);
         if expected.is_none() || (expected.unwrap() - due).abs() > 2 {
             add!(
                 "Payable balance",

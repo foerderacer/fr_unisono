@@ -282,6 +282,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
                  UNIQUE(scope, mailbox, message_id, attachment_id)
              );
              INSERT INTO finance_candidates SELECT * FROM finance_candidates_old;
+             CREATE TABLE finance_mail_labels_new (
+                 candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
+                 invoice INTEGER NOT NULL CHECK(invoice IN (0,1)),
+                 kind TEXT NOT NULL DEFAULT 'ranking'
+             );
+             INSERT INTO finance_mail_labels_new SELECT * FROM finance_mail_labels;
+             DROP TABLE finance_mail_labels;
+             ALTER TABLE finance_mail_labels_new RENAME TO finance_mail_labels;
              DROP TABLE finance_candidates_old;
              CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
              COMMIT;",
@@ -329,13 +337,13 @@ pub(super) fn active_mailbox_from_db(db: &Connection, scope: &str) -> Result<Opt
     }
     let stored: Option<String> = db
         .query_row(
-            "SELECT value FROM finance_meta WHERE key='last_mailbox'",
-            [],
+            "SELECT value FROM finance_meta WHERE key=?1",
+            [format!("last_mailbox\0{scope}")],
             |r| r.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
-    Ok(stored.and_then(|v| v.strip_prefix(&format!("{scope}\0")).map(str::to_owned)))
+    Ok(stored)
 }
 
 fn invalid(message: &str) -> FrError {
@@ -576,8 +584,8 @@ impl FinanceLedger {
                         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(mailbox) = active_mailbox_from_db(&db, scope)? {
                             let _ = db.execute(
-                                "INSERT OR REPLACE INTO finance_meta(key,value) VALUES ('last_mailbox',?1)",
-                                [format!("{scope}\0{mailbox}")],
+                                "INSERT OR REPLACE INTO finance_meta(key,value) VALUES (?1,?2)",
+                                [format!("last_mailbox\0{scope}"), mailbox],
                             );
                         }
                         db.execute("DELETE FROM finance_mail WHERE scope=?1", [scope])
@@ -732,7 +740,8 @@ impl FinanceLedger {
                     ],
                 )
                 .map_err(sqlite_err)?;
-            } else if message.needs_content_check() {
+            }
+            if message.needs_content_check() {
                 tx.execute(
                     "INSERT INTO finance_mail_staging
                     (id,scope,mailbox,message_id,sender,subject,received,body,attachments_json)

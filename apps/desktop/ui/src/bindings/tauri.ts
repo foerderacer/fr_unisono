@@ -583,6 +583,7 @@ export type InvoiceFields_Deserialize = {
 	currencyMismatch: boolean,
 	prepaidCents?: number | null,
 	duePayableCents?: number | null,
+	payableRoundingCents?: number | null,
 };
 
 export type InvoiceFields_Serialize = {
@@ -603,6 +604,7 @@ export type InvoiceFields_Serialize = {
 	currencyMismatch: boolean,
 	prepaidCents: number | null,
 	duePayableCents: number | null,
+	payableRoundingCents: number | null,
 };
 
 export type InvoiceLabel = "unsorted" | "invoice" | "other";

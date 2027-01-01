@@ -61,6 +61,8 @@ pub struct InvoiceFields {
     pub prepaid_cents: Option<i64>,
     #[specta(type = Option<f64>)]
     pub due_payable_cents: Option<i64>,
+    #[specta(type = Option<f64>)]
+    pub payable_rounding_cents: Option<i64>,
 }
 
 impl InvoiceFields {
@@ -434,6 +436,7 @@ fn from_xml(text: &str) -> InvoiceFields {
             .or_else(|| child_text(root, "PrepaidAmount"))
             .and_then(parse_cents);
         f.due_payable_cents = child_text(root, "DuePayableAmount").and_then(parse_cents);
+        f.payable_rounding_cents = child_text(root, "PayableRoundingAmount").and_then(parse_cents);
         // Validate net + VAT against the declared grand total, not the balance
         // remaining after prepayment.
         f.gross_cents = gross;
@@ -476,6 +479,7 @@ fn from_xml(text: &str) -> InvoiceFields {
                     | "PrepaidAmount"
                     | "TotalPrepaidAmount"
                     | "DuePayableAmount"
+                    | "PayableRoundingAmount"
             )
         })
         .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
@@ -786,6 +790,11 @@ fn find_amount_filtered(
             continue;
         }
         for cap in re.captures_iter(line) {
+            // Skip percentages such as "19 %" before an amount on the same line.
+            let after = &line[cap.get(0).unwrap().end()..];
+            if after.trim_start().starts_with('%') {
+                continue;
+            }
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
             if let Some(mut cents) = parse_cents(raw) {
                 if cap
@@ -830,17 +839,23 @@ fn parse_cents(raw: &str) -> Option<i64> {
     let negative = s.starts_with('-') || s.starts_with("EUR -");
     let s =
         s.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == '-');
-    let first = s.rfind([',', '.'])?;
-    let (whole_part, frac_part) = s.split_at(first);
-    let frac = &frac_part[1..];
-    let (integer, cents) = if frac.len() == 2 && frac.chars().all(|c| c.is_ascii_digit()) {
-        (whole_part.to_owned(), frac.to_owned())
-    } else if frac.len() == 3
-        && frac.chars().all(|c| c.is_ascii_digit())
-        && whole_part.chars().filter(|c| c.is_ascii_digit()).count() <= 3
-    {
-        // German thousands separator: 1.234 or 1,234
-        (format!("{whole_part}{frac}"), "00".to_owned())
+    let (integer, cents) = if let Some(first) = s.rfind([',', '.']) {
+        let (whole_part, frac_part) = s.split_at(first);
+        let frac = &frac_part[1..];
+        if frac.len() == 2 && frac.chars().all(|c| c.is_ascii_digit()) {
+            (whole_part.to_owned(), frac.to_owned())
+        } else if frac.len() == 3
+            && frac.chars().all(|c| c.is_ascii_digit())
+            && whole_part.chars().filter(|c| c.is_ascii_digit()).count() <= 3
+        {
+            // German thousands separator: 1.234 or 1,234
+            (format!("{whole_part}{frac}"), "00".to_owned())
+        } else {
+            return None;
+        }
+    } else if s.chars().all(|c| c.is_ascii_digit()) {
+        // EN 16931 XML allows integer decimals such as "10" or "228".
+        (s.to_owned(), "00".to_owned())
     } else {
         return None;
     };
@@ -970,6 +985,8 @@ mod tests {
         assert_eq!(f.gross_cents, Some(23800));
         assert_eq!(f.prepaid_cents, Some(1000));
         assert_eq!(f.due_payable_cents, Some(22800));
+        assert_eq!(parse_cents("10"), Some(1000));
+        assert_eq!(parse_cents("228"), Some(22800));
     }
 
     #[test]
