@@ -191,3 +191,7 @@ jobs:
           if ((Get-Item $source).Length -le 0) {
             throw "Bundled Blood runtime at $source is empty."
           }
+          $profileDll = Join-Path $env:GITHUB_WORKSPACE 'target/release/bestell_core.dll'
+          if (-not (Test-Path $profileDll)) {
+            throw "Missing Blood runtime beside the release executable at $profileDll"
+          }

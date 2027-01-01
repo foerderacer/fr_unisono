@@ -113,17 +113,31 @@ fn main() {
     // binaries in target/<profile> and test executables in target/<profile>/deps.
     // OUT_DIR lives at target/<profile>/build/<package>/<hash>/out (or an older flat layout), so
     // find the nearest `build` ancestor and use its parent as the profile directory.
-    if let Some(shared) = runtime_lib
-        && let Some(profile_dir) = out_dir
+    if let Some(shared) = runtime_lib {
+        if let Some(profile_dir) = out_dir
             .ancestors()
             .find(|path| path.file_name().is_some_and(|name| name == "build"))
             .and_then(Path::parent)
-    {
-        for destination in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
-            if destination.is_dir() {
-                let dest = destination.join(shared);
-                let _ = fs::copy(&lib_path, &dest);
+        {
+            for destination in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
+                if destination.is_dir() {
+                    let dest = destination.join(shared);
+                    let _ = fs::copy(&lib_path, &dest);
+                }
             }
         }
+        // Tauri validates `bundle.resources` during every fr-desktop build (including debug /
+        // clippy). Stage the built DLL at a stable, gitignored path that exists regardless of
+        // whether Cargo is building debug or release; the release build overwrites it with the
+        // optimized DLL before bundling.
+        let runtime_dir = manifest_dir.join("runtime");
+        let _ = fs::create_dir_all(&runtime_dir);
+        let staging = runtime_dir.join(shared);
+        fs::copy(&lib_path, &staging).unwrap_or_else(|err| {
+            panic!(
+                "failed to stage Blood runtime DLL at `{}`: {err}",
+                staging.display()
+            )
+        });
     }
 }

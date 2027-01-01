@@ -107,6 +107,23 @@ jobs:
       - name: Verify Rust tests before packaging
         run: cargo test --workspace
 
+      - name: Prebuild Orders Blood runtime (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release -p fr-mod-orders
+
+      - name: Verify Windows Blood runtime staging
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $staged = 'crates/modules/fr-mod-orders/runtime/bestell_core.dll'
+          if (-not (Test-Path $staged) -or (Get-Item $staged).Length -le 0) {
+            throw "Blood runtime staging DLL is missing or empty at $staged"
+          }
+          $profileDll = 'target/release/bestell_core.dll'
+          if (-not (Test-Path $profileDll) -or (Get-Item $profileDll).Length -le 0) {
+            throw "Blood runtime is missing beside the release executable at $profileDll"
+          }
+
       - name: Detect Apple signing configuration
         id: apple_signing
         shell: bash

@@ -1,7 +1,7 @@
 {
   "bundle": {
     "resources": {
-      "../../../target/release/bestell_core.dll": "bestell_core.dll"
+      "../../../crates/modules/fr-mod-orders/runtime/bestell_core.dll": "bestell_core.dll"
     }
   }
 }
