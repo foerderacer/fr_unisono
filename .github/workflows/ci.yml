@@ -92,6 +92,13 @@ jobs:
       - name: Verify TypeScript IPC bindings are up to date
         run: git diff --exit-code -- apps/desktop/ui/src/bindings/tauri.ts
 
+      - name: Build Tauri application (macOS, no bundle)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop/ui
+        env:
+          FR_DEFAULT_NEXTCLOUD_URL: ${{ vars.FR_DEFAULT_NEXTCLOUD_URL }}
+        run: npm run tauri -- build --no-bundle
+
   frontend-quality:
     name: Frontend Typecheck, Lint & Build
     runs-on: ubuntu-latest
