@@ -845,6 +845,7 @@ fn should_promote(
     scope: &str,
 ) -> std::result::Result<bool, ()> {
     let local_invoice = fields.scanned
+        || fields.incomplete_text
         || fields.structured
         || (fields.kind == DocumentKind::Invoice
             && (fields.invoice_number.is_some() || fields.gross_cents.is_some()));
@@ -1494,13 +1495,15 @@ Gesamtbetrag: 119.00 EUR";
             invoice_number: Some("RE-99".into()),
             vendor: Some("Example GmbH".into()),
             gross_cents: Some(11900),
+            prepaid_cents: Some(10000),
+            due_payable_cents: Some(1900),
             currency: Some("EUR".into()),
             issue_date: Some("2026-11-28".into()),
             ..Default::default()
         };
         let req = pending_entry_request(&item, &fields);
         assert_eq!(req.vendor, "Example GmbH");
-        assert_eq!(req.amount_cents, 11900);
+        assert_eq!(req.amount_cents, 1900);
         assert_eq!(req.entry_date, "2026-11-28");
         assert_eq!(req.status, FinanceEntryStatus::Pending);
         assert!(req.description.contains("RE-99"));

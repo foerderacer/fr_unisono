@@ -171,7 +171,22 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             0,
         );
     }
-    if fields.ambiguous_balance {
+    if fields.incomplete_text {
+        add!(
+            "Document completeness",
+            CheckStatus::Warning,
+            "Finance could only check part of the text. Verify the balance on the original.",
+            0,
+        );
+    }
+    if !fields.structured && fields.due_payable_cents.is_none() {
+        add!(
+            "Payable balance",
+            CheckStatus::Warning,
+            "No clear balance due was found. Check the original for payments or credits.",
+            0,
+        );
+    } else if fields.ambiguous_balance {
         add!(
             "Payable balance",
             CheckStatus::Warning,

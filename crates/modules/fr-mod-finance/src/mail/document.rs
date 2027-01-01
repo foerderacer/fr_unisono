@@ -67,10 +67,21 @@ pub struct InvoiceFields {
     #[serde(skip)]
     #[specta(skip)]
     pub ambiguous_balance: bool,
+    #[serde(skip)]
+    #[specta(skip)]
+    pub incomplete_text: bool,
 }
 
 impl InvoiceFields {
     pub(super) fn payable_cents(&self) -> Option<i64> {
+        if self.incomplete_text || self.ambiguous_balance {
+            return None;
+        }
+        // Only structured invoices have well-defined semantics for omitted
+        // adjustments. A gross total in free text never proves a balance due.
+        if !self.structured {
+            return self.due_payable_cents;
+        }
         self.due_payable_cents.or_else(|| {
             let balance = i128::from(self.gross_cents?)
                 - i128::from(self.prepaid_cents.unwrap_or(0))
@@ -137,6 +148,8 @@ impl InvoiceFields {
 /// Inspect one attachment and combine it with the enclosing email's context.
 pub(super) fn from_email(body: &str, sender: &str, subject: &str) -> (InvoiceFields, String) {
     let mut fields = from_text(&format!("{subject}\n{body}"), body, sender);
+    // The local mailbox cache stores at most 4,000 characters per message.
+    fields.incomplete_text |= body.chars().count() >= 4000;
     fields.has_text = true;
     fields.merge_context(body, sender);
     (fields, limit_text(body))
@@ -180,16 +193,8 @@ pub(super) fn parse_attachment(
         if !fields.structured && !fields.scanned {
             let extracted =
                 pdf_text(bytes).or_else(|| pdf_extract::extract_text_from_mem(bytes).ok());
-            if let Some(extracted) = extracted {
-                let extracted = limit_text(&extracted);
-                if !extracted.trim().is_empty() {
-                    fields = from_text(&extracted, body, sender);
-                    fields.has_text = true;
-                    text = extracted;
-                } else {
-                    fields.scanned = true;
-                    fields.vendor = Some(clean_vendor(sender));
-                }
+            if let Some(extracted) = extracted.filter(|s| !s.trim().is_empty()) {
+                (fields, text) = extracted_text(&extracted, body, sender);
             } else {
                 fields.scanned = true;
                 fields.vendor = Some(clean_vendor(sender));
@@ -198,25 +203,31 @@ pub(super) fn parse_attachment(
     } else if is_xml {
         if let Some(xml) = trimmed_text(bytes) {
             fields = from_xml(&xml);
-            text = limit_text(&xml);
-            if !fields.structured && XmlDocument::parse(&xml).is_err() {
+            if fields.structured {
+                text = limit_text(&xml);
+            } else if XmlDocument::parse(&xml).is_err() {
                 fields.scanned = true;
-            } else if !fields.structured {
-                fields = from_text(&text, body, sender);
-                fields.has_text = true;
+            } else {
+                (fields, text) = extracted_text(&xml, body, sender);
             }
         } else {
             fields.scanned = true;
         }
     } else if let Some(plain) = trimmed_text(bytes) {
-        text = limit_text(&plain);
-        fields = from_text(&text, body, sender);
-        fields.has_text = true;
+        (fields, text) = extracted_text(&plain, body, sender);
     } else {
         fields.scanned = true;
         fields.vendor = Some(clean_vendor(sender));
     }
     fields.merge_context(body, sender);
+    (fields, text)
+}
+
+fn extracted_text(raw: &str, body: &str, sender: &str) -> (InvoiceFields, String) {
+    let text = limit_text(raw);
+    let mut fields = from_text(&text, body, sender);
+    fields.has_text = true;
+    fields.incomplete_text |= text.len() != raw.len();
     (fields, text)
 }
 
@@ -256,19 +267,12 @@ fn pdf_text(bytes: &[u8]) -> Option<String> {
         }
     });
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > 4 * 1024 * 1024 {
-                    break;
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(_) => break,
-        }
-    }
+    const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+    let complete = stdout
+        .by_ref()
+        .take(OUTPUT_LIMIT + 1)
+        .read_to_end(&mut out)
+        .is_ok_and(|n| n <= OUTPUT_LIMIT as usize);
     drop(stdout);
     let mut status = None;
     while status.is_none() {
@@ -288,7 +292,7 @@ fn pdf_text(bytes: &[u8]) -> Option<String> {
         cvar.notify_one();
     }
     let _ = watchdog.join();
-    if status.is_some_and(|s| s.success()) {
+    if complete && status.is_some_and(|s| s.success()) {
         String::from_utf8(out).ok()
     } else {
         None
@@ -363,13 +367,44 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
             }
         }
     }
-    // PDF/A-3 also exposes associated files through the catalog's AF array.
-    if catalog.has(b"AF") {
-        let associated = catalog.get_deref(b"AF", &doc)?.as_array()?;
-        if associated.len() > 256 {
-            return Err(Error::ReferenceLimit);
+    // Associated files can belong to pages, annotations, XObjects or other
+    // containers in addition to the catalog. Traverse reachable objects once,
+    // including direct dictionaries embedded in arrays and stream metadata.
+    let mut pending = vec![doc.trailer.get(b"Root")?];
+    let mut seen = std::collections::HashSet::new();
+    let mut advertised = !files.is_empty();
+    while let Some(object) = pending.pop() {
+        let (id, object) = doc.dereference(object)?;
+        if id.is_some_and(|id| !seen.insert(id)) {
+            continue;
         }
-        files.extend(associated.iter().map(|file| (None, file)));
+        let dict = match object {
+            lopdf::Object::Dictionary(dict) => dict,
+            lopdf::Object::Stream(stream) => &stream.dict,
+            lopdf::Object::Array(array) => {
+                pending.extend(array);
+                continue;
+            }
+            _ => continue,
+        };
+        if dict.has(b"AF") {
+            let associated = dict.get_deref(b"AF", &doc)?.as_array()?;
+            if associated.is_empty() || files.len() + associated.len() > 512 {
+                return Err(Error::InvalidStream("Invalid associated files".into()));
+            }
+            advertised = true;
+            files.extend(associated.iter().map(|file| (None, file)));
+        }
+        // A file-attachment annotation can point straight at a file spec
+        // without an AF array or an embedded file name tree.
+        if dict.has(b"EF") {
+            advertised = true;
+            if files.len() >= 1024 {
+                return Err(Error::ReferenceLimit);
+            }
+            files.push((None, object));
+        }
+        pending.extend(dict.iter().map(|(_, value)| value));
     }
     let mut xml = None;
     let mut streams = std::collections::HashSet::new();
@@ -407,6 +442,11 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
             }
             xml = Some(text);
         }
+    }
+    if advertised && xml.is_none() {
+        return Err(Error::InvalidStream(
+            "Unrecognized associated document".into(),
+        ));
     }
     Ok(xml)
 }
@@ -660,14 +700,14 @@ fn text_settlement(text: &str, fields: &mut InvoiceFields) -> Vec<String> {
             r"(?ix)\b(?:
                 (?P<prepaid>
                     pre[-\s]?paid(?:\s+amount)? | pre[-\s]?payments? | advance\s+payments?
-                    | deposit(?:\s+paid)? | payments?\s+(?:received|made|applied)
+                    | deposit(?:\s+paid)? | payments?\s+(?:received|made|applied|to\s+date)
                     | (?:amount\s+)?paid(?:\s+in\s+full)? | settled
                     | (?:an|voraus|abschlags|teil)zahlung(?:en)? | vorkasse
                     | bezahlt | gezahlt | geleistet | beglichen | zahlungseingang
                     | erhaltene\s+zahlungen | verrechnete\s+zahlungen
                 )
                 | (?P<due>
-                    amount\s+(?:due|payable|outstanding|to\s+pay)
+                    amount\s+(?:due|payable|outstanding|(?:left\s+)?to\s+pay)
                     | (?:outstanding|remaining|open|unpaid)\s+(?:amount|balance)
                     | balance(?:\s+due|\s+payable)? | total\s+(?:due|payable)
                     | zu\s+zahlender\s+betrag | zu\s+zahlen | offener\s+betrag
@@ -716,11 +756,6 @@ fn text_settlement(text: &str, fields: &mut InvoiceFields) -> Vec<String> {
             fields.ambiguous_balance = true;
         }
     }
-    if fields.due_payable_cents.is_none()
-        && (fields.prepaid_cents.is_some() || fields.payable_rounding_cents.is_some())
-    {
-        fields.ambiguous_balance = true;
-    }
     currencies
 }
 
@@ -728,6 +763,9 @@ fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
     let combined = format!("{text}\n{body}");
     let mut f = InvoiceFields {
         invoice_number: find_invoice_number(text),
+        // Line-based field readers inspect at most 500 lines. Never book from
+        // a partial extraction, even if the opening page looks self-consistent.
+        incomplete_text: text.lines().nth(500).is_some() || text.contains('\u{fffd}'),
         vendor: find_vendor(text),
         recipient: find_recipient(text),
         issue_date: find_date(text, &["rechnungsdatum", "datum", "invoice date", "issued"]),
@@ -1179,6 +1217,27 @@ mod tests {
             match layout {
                 "direct" => catalog.set("Names", dictionary! { "EmbeddedFiles" => leaf }),
                 "associated" => catalog.set("AF", vec![spec.into()]),
+                "page" | "broken-page" => {
+                    doc.version = "2.0".into();
+                    let association = if layout == "page" {
+                        doc.add_object(Object::Array(vec![spec.into()]))
+                    } else {
+                        doc.new_object_id()
+                    };
+                    doc.get_object_mut(page)
+                        .unwrap()
+                        .as_dict_mut()
+                        .unwrap()
+                        .set("AF", association);
+                }
+                "annotation" => {
+                    let annotation = dictionary! { "Subtype" => "FileAttachment", "FS" => spec };
+                    doc.get_object_mut(page)
+                        .unwrap()
+                        .as_dict_mut()
+                        .unwrap()
+                        .set("Annots", vec![annotation.into()]);
+                }
                 "broken" => catalog.set(
                     "Names",
                     dictionary! { "EmbeddedFiles" => doc.new_object_id() },
@@ -1202,10 +1261,18 @@ mod tests {
     #[test]
     fn pdf_attachment_references_cannot_hide_credit_notes_or_invalid_xml() {
         let xml = "<CrossIndustryInvoice><ExchangedDocument><TypeCode>261</TypeCode></ExchangedDocument></CrossIndustryInvoice>";
-        for layout in ["direct", "indirect", "associated", "broken"] {
-            let pdf = sample_pdf("", Some((layout, xml)));
+        for layout in [
+            "direct",
+            "indirect",
+            "associated",
+            "page",
+            "annotation",
+            "broken",
+            "broken-page",
+        ] {
+            let pdf = sample_pdf("Balance due: 119.00 EUR", Some((layout, xml)));
             let (f, _) = parse_attachment("invoice.pdf", "", &pdf, "Invoice", "");
-            if layout == "broken" {
+            if layout.starts_with("broken") {
                 assert!(f.scanned);
             } else {
                 assert_eq!(f.kind, DocumentKind::CreditNote, "{layout}");
@@ -1224,6 +1291,24 @@ mod tests {
         let mut history = History::default();
         history.vendors.insert(normalize_key("Example Parts"));
         for (settlement, due, auto) in [
+            (
+                "Payments to date: 100.00 EUR\nAmount left to pay: 19.00 EUR",
+                Some(1900),
+                true,
+            ),
+            (
+                "Payments to date: 119.00 EUR\nAmount left to pay: 0.00 EUR",
+                Some(0),
+                false,
+            ),
+            ("Amount left to pay: 19.00 EUR", Some(1900), false),
+            (
+                "Prior remittances: 100.00 EUR\nStill owed: 19.00 EUR",
+                None,
+                false,
+            ),
+            ("", None, false),
+            ("Balance due: 119.00 EUR", Some(11900), true),
             (
                 "Prepaid: 100.00 EUR\nBalance due: 19.00 EUR",
                 Some(1900),
@@ -1261,8 +1346,26 @@ mod tests {
             let result = assess(&f, &history);
             assert_eq!(result.auto_add, auto, "{text}: {:?}", result.checks);
             if auto {
-                assert_eq!(f.payable_cents(), Some(1900));
+                assert_eq!(f.payable_cents(), due);
+            } else if due.is_none() {
+                assert_eq!(f.payable_cents(), None);
             }
+        }
+    }
+
+    #[test]
+    fn incomplete_text_cannot_post_even_if_the_first_page_balances() {
+        use super::super::decision::{History, assess, normalize_key};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        let summary = "Invoice number: RE-101\nVendor: Example Parts\nBill to: FoerdeRacer\nNet amount: 100.00 EUR\nVAT: 19.00 EUR\nGrand total: 119.00 EUR\nBalance due: 119.00 EUR\n";
+        assert!(assess(&extracted_text(summary, "", "").0, &history).auto_add);
+        for padding in ["x".repeat(200_001), "line\n".repeat(501)] {
+            let text = format!("{summary}{padding}\nPrepaid: 100.00 EUR\nBalance due: 19.00 EUR");
+            let (fields, _) = extracted_text(&text, "", "");
+            assert!(fields.incomplete_text);
+            assert_eq!(fields.payable_cents(), None);
+            assert!(!assess(&fields, &history).auto_add);
         }
     }
 
