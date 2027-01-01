@@ -138,16 +138,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # macOS Tauri builds run inside the single macOS rust-quality job to avoid a second
+        # macOS runner acquisition (hosted arm64 capacity is frequently constrained).
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install pinned Blood toolchain (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.30
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned Blood toolchain (Windows)
         if: runner.os == 'Windows'
