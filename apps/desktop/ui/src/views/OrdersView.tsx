@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   Landmark,
+  Loader2,
   Pencil,
   Plus,
   RefreshCw,
@@ -17,7 +18,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   Account,
@@ -63,6 +64,7 @@ import {
 import { QUICK_CHAT_SHORTCUT } from "../lib/platform";
 import {
   areSingleKeyShortcutsEnabled,
+  handleToolbarKeyDown,
   hasActiveOverlay,
   isEditableTarget,
   useSingleKeyShortcutsEnabled,
@@ -91,21 +93,33 @@ const STATUS_ORDER: OrderStatus[] = [
 ];
 
 const STATUS_BADGE: Record<OrderStatus, string> = {
-  open: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-  approved: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-  ordered: "border-sky-500/30 bg-sky-500/10 text-sky-300",
-  paid: "border-violet-500/30 bg-violet-500/10 text-violet-300",
-  received: "border-teal-500/30 bg-teal-500/10 text-teal-300",
-  rejected: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+  open: "border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] text-[var(--status-warning-text)]",
+  approved:
+    "border-[var(--status-positive)]/35 bg-[var(--status-positive-soft)] text-[var(--status-positive-text)]",
+  ordered:
+    "border-[var(--status-info)]/35 bg-[var(--status-info-soft)] text-[var(--status-info-text)]",
+  paid: "border-[var(--status-violet)]/35 bg-[var(--status-violet-soft)] text-[var(--status-violet-text)]",
+  received:
+    "border-[var(--status-teal)]/35 bg-[var(--status-teal-soft)] text-[var(--status-teal-text)]",
+  rejected:
+    "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]",
 };
 
 const STATUS_DOT: Record<OrderStatus, string> = {
-  open: "bg-amber-400",
-  approved: "bg-emerald-400",
-  ordered: "bg-sky-400",
-  paid: "bg-violet-400",
-  received: "bg-teal-400",
-  rejected: "bg-rose-400",
+  open: "bg-[var(--status-warning)]",
+  approved: "bg-[var(--status-positive)]",
+  ordered: "bg-[var(--status-info)]",
+  paid: "bg-[var(--status-violet)]",
+  received: "bg-[var(--status-teal)]",
+  rejected: "bg-[var(--status-danger)]",
+};
+
+const TRANSITION_NOTICES: Record<OrderAction, string> = {
+  approve: "Approval recorded.",
+  reject: "Request rejected.",
+  markOrdered: "Order marked as ordered.",
+  markPaid: "Payment recorded.",
+  markReceived: "Delivery recorded.",
 };
 
 function todayIsoDate(): string {
@@ -259,7 +273,7 @@ function draftToRequest(draft: OrderDraft): {
   if (draft.amount.trim()) {
     amountCents = parseAmountToCents(draft.amount);
     if (amountCents === null) {
-      return { error: "Amount must be a valid decimal amount (e.g. 45,99)." };
+      return { error: "Amount must be a valid decimal amount (e.g. 45.99)." };
     }
   }
   const request: UpsertOrderRequest_Deserialize = {
@@ -364,6 +378,13 @@ export function OrdersView({
   const [orderDraft, setOrderDraft] = useState<OrderDraft | null>(null);
   const [orderFormError, setOrderFormError] = useState<string | null>(null);
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [confirmDiscardOrder, setConfirmDiscardOrder] = useState(false);
+  const orderDraftOpenRef = useRef(false);
+  const orderDraftSnapshotRef = useRef("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const [armedCatalogDelete, setArmedCatalogDelete] = useState<string | null>(
+    null,
+  );
 
   const [transitionState, setTransitionState] = useState<{
     order: Order_Serialize;
@@ -439,6 +460,30 @@ export function OrdersView({
   }, [selectedOrderId]);
 
   useEffect(() => {
+    if (orderDraft && !orderDraftOpenRef.current) {
+      orderDraftOpenRef.current = true;
+      orderDraftSnapshotRef.current = JSON.stringify(orderDraft);
+      setConfirmDiscardOrder(false);
+    } else if (!orderDraft) {
+      orderDraftOpenRef.current = false;
+      orderDraftSnapshotRef.current = "";
+      setConfirmDiscardOrder(false);
+    }
+  }, [orderDraft]);
+
+  const isOrderDraftDirty =
+    orderDraft !== null &&
+    JSON.stringify(orderDraft) !== orderDraftSnapshotRef.current;
+
+  function requestCloseOrderDraft() {
+    if (isOrderDraftDirty) {
+      setConfirmDiscardOrder(true);
+    } else {
+      setOrderDraft(null);
+    }
+  }
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.key !== "/" ||
@@ -451,12 +496,9 @@ export function OrdersView({
       ) {
         return;
       }
-      const input = document.querySelector<HTMLInputElement>(
-        'input[aria-label="Search orders"]',
-      );
-      if (input) {
+      if (searchRef.current) {
         event.preventDefault();
-        input.focus();
+        searchRef.current.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -510,12 +552,47 @@ export function OrdersView({
     return accounts.find((account) => account.id === accountId)?.name ?? accountId;
   }
 
+  function accountOrderCount(accountId: string): number {
+    return orders.filter((order) => order.accountId === accountId).length;
+  }
+
+  function handleOrderListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Escape") {
+      if (selectedOrderId) {
+        event.preventDefault();
+        setSelectedOrderId(null);
+        onSetInspectorOpen(false);
+      }
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (filteredOrders.length === 0) return;
+    event.preventDefault();
+    const currentIndex = selectedOrderId
+      ? filteredOrders.findIndex((order) => order.id === selectedOrderId)
+      : -1;
+    const nextIndex =
+      event.key === "ArrowDown"
+        ? Math.min(filteredOrders.length - 1, currentIndex + 1)
+        : Math.max(0, currentIndex <= 0 ? 0 : currentIndex - 1);
+    const nextOrder = filteredOrders[nextIndex];
+    if (!nextOrder) return;
+    selectOrder(nextOrder);
+    const row = event.currentTarget.querySelector<HTMLElement>(
+      `[data-order-id="${nextOrder.id}"]`,
+    );
+    row?.focus();
+  }
+
   async function handleSaveOrder() {
     if (!orderDraft) return;
     setOrderFormError(null);
     const { request, error: validationError } = draftToRequest(orderDraft);
     if (!request) {
       setOrderFormError(validationError ?? "Please check the order fields.");
+      window.requestAnimationFrame(() => {
+        document.getElementById("order-title")?.focus();
+      });
       return;
     }
     setMutating(true);
@@ -554,7 +631,7 @@ export function OrdersView({
     setTransitionError(null);
     setTransitionState({ order, action });
     setTransitionForm({
-      actor: action === "approve" || action === "reject" ? "" : order.creator ?? "",
+      actor: "",
       date: todayIsoDate(),
       reason: "",
       orderType: order.orderType ?? "",
@@ -591,7 +668,7 @@ export function OrdersView({
           setTransitionError({
             code: "invalid_input",
             title: "Check the amount",
-            message: "Amount must be a valid decimal amount (e.g. 45,99).",
+            message: "Amount must be a valid decimal amount (e.g. 45.99).",
             recoveryHint: null,
             technicalDetails: null,
           });
@@ -615,7 +692,7 @@ export function OrdersView({
       setTransitionState(null);
       setTransitionForm(null);
       await loadAll();
-      flashNotice(`Order ${ORDER_ACTION_LABELS[action].toLowerCase()}.`);
+      flashNotice(TRANSITION_NOTICES[action]);
     } catch (err) {
       setTransitionError(toUserFacingError(err));
     } finally {
@@ -648,8 +725,8 @@ export function OrdersView({
     if (!name) {
       setCatalogError({
         code: "invalid_input",
-        title: "Check the resort",
-        message: "Resort name is required.",
+        title: "Check the budget area",
+        message: "Budget area name is required.",
         recoveryHint: null,
         technicalDetails: null,
       });
@@ -662,7 +739,7 @@ export function OrdersView({
       setCatalogError({
         code: "invalid_input",
         title: "Check the budget",
-        message: "Budget must be a valid decimal amount (e.g. 3000,00).",
+        message: "Budget must be a valid decimal amount (e.g. 3000.00).",
         recoveryHint: null,
         technicalDetails: null,
       });
@@ -670,8 +747,10 @@ export function OrdersView({
     }
     try {
       await upsertResort({ id: resortDraft.id, name, budgetCents });
+      const wasEditing = resortDraft.id !== null;
       setResortDraft({ id: null, name: "", budget: "" });
       await loadAll();
+      flashNotice(wasEditing ? "Budget area updated." : "Budget area added.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
     }
@@ -682,7 +761,9 @@ export function OrdersView({
     try {
       await deleteResort(resortId);
       if (resortFilter === resortId) setResortFilter("all");
+      setArmedCatalogDelete(null);
       await loadAll();
+      flashNotice("Budget area deleted.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
     }
@@ -708,7 +789,7 @@ export function OrdersView({
       setCatalogError({
         code: "invalid_input",
         title: "Check the balance",
-        message: "Balance must be a valid decimal amount (e.g. 3298,00).",
+        message: "Balance must be a valid decimal amount (e.g. 3298.00).",
         recoveryHint: null,
         technicalDetails: null,
       });
@@ -716,8 +797,10 @@ export function OrdersView({
     }
     try {
       await upsertAccount({ id: accountDraft.id, name, balanceCents });
+      const wasEditing = accountDraft.id !== null;
       setAccountDraft({ id: null, name: "", balance: "" });
       await loadAll();
+      flashNotice(wasEditing ? "Account updated." : "Account added.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
     }
@@ -727,7 +810,9 @@ export function OrdersView({
     setCatalogError(null);
     try {
       await deleteAccount(accountId);
+      setArmedCatalogDelete(null);
       await loadAll();
+      flashNotice("Account deleted.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
     }
@@ -778,6 +863,7 @@ export function OrdersView({
         orderType: "",
       });
       await loadAll();
+      flashNotice("Template saved.");
     } catch (err) {
       setTemplateError(toUserFacingError(err).message);
     }
@@ -787,7 +873,9 @@ export function OrdersView({
     setTemplateError(null);
     try {
       await deleteStandardOrder(id);
+      setArmedCatalogDelete(null);
       await loadAll();
+      flashNotice("Template deleted.");
     } catch (err) {
       setTemplateError(toUserFacingError(err).message);
     }
@@ -830,6 +918,12 @@ export function OrdersView({
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
+              {statusFilter === "all" && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r bg-[var(--accent)]"
+                />
+              )}
               <span>All orders</span>
               <span className="mono-num text-[10px] text-[var(--text-muted)]">
                 {orders.length}
@@ -847,6 +941,12 @@ export function OrdersView({
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
+                {statusFilter === status && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r bg-[var(--accent)]"
+                  />
+                )}
                 <span className="flex items-center gap-2">
                   <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[status]}`} />
                   {ORDER_STATUS_LABELS[status]}
@@ -862,7 +962,7 @@ export function OrdersView({
         <div>
           <div className="mb-1 flex items-center justify-between px-2">
             <h2 className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
-              Resorts
+              Budget areas
             </h2>
             {resortFilter !== "all" && (
               <button
@@ -877,7 +977,7 @@ export function OrdersView({
           <div className="space-y-0.5">
             {resorts.length === 0 && (
               <p className="px-2 text-[11px] text-[var(--text-muted)]">
-                No resorts yet.
+                No budget areas yet.
               </p>
             )}
             {resorts.map((resort) => (
@@ -894,6 +994,12 @@ export function OrdersView({
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
+                {resortFilter === resort.id && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r bg-[var(--accent)]"
+                  />
+                )}
                 <span className="flex min-w-0 items-center gap-2">
                   <Landmark
                     className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
@@ -1076,7 +1182,7 @@ export function OrdersView({
 
         <dl className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-hairline)] text-xs">
           <div className="flex items-center justify-between py-2">
-            <dt className="text-[var(--text-muted)]">Resort</dt>
+            <dt className="text-[var(--text-muted)]">Budget area</dt>
             <dd className="text-[var(--text-primary)]">
               {selectedOrder.resortName ?? resortName(selectedOrder.resortId)}
             </dd>
@@ -1250,15 +1356,7 @@ export function OrdersView({
         )}
 
         {selectedOrder.link && (
-          <button
-            type="button"
-            onClick={() => {
-              if (/^https?:\/\//i.test(selectedOrder.link ?? "")) {
-                void openExternalUrl(selectedOrder.link!);
-              }
-            }}
-            className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left text-xs hover:bg-[var(--bg-elevated)]"
-          >
+          <div className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left text-xs">
             <span className="flex min-w-0 items-center gap-2">
               <ExternalLink
                 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
@@ -1268,7 +1366,17 @@ export function OrdersView({
                 {selectedOrder.link}
               </span>
             </span>
-          </button>
+            {/^https?:\/\//i.test(selectedOrder.link) && (
+              <button
+                type="button"
+                aria-label="Open link in browser"
+                onClick={() => void openExternalUrl(selectedOrder.link!)}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)] hover:bg-[var(--bg-hover)]"
+              >
+                Open
+              </button>
+            )}
+          </div>
         )}
       </div>
       <div className="mono-num flex h-8 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
@@ -1283,183 +1391,258 @@ export function OrdersView({
       icon={ClipboardList}
       title="Select an order"
       description="Inspect lifecycle dates, payment details, and next actions here."
-      footerLeft="Bestellungen"
+      footerLeft="Orders"
       footerRight={`${filteredOrders.length} orders`}
     />
   );
 
-  const budgetsView = (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4">
-      <div className="mx-auto max-w-4xl space-y-6">
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-[var(--text-primary)]">
-              Resort budgets
-            </h2>
-            <button
-              type="button"
-              onClick={() => {
-                setCatalogError(null);
-                setCatalogOpen(true);
-              }}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Edit resorts
-            </button>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            {(summary?.resorts ?? []).map((resort) => {
-              const budget = resort.budgetCents ?? 0;
-              const spent = resort.spentCents ?? 0;
-              const projected = resort.projectedCents ?? 0;
-              const spentPct =
-                budget > 0 ? Math.min(100, Math.max(0, (spent / budget) * 100)) : 0;
-              const projectedPct =
-                budget > 0
-                  ? Math.min(100, Math.max(0, (projected / budget) * 100))
-                  : 0;
-              return (
-                <div
-                  key={resort.id}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-medium text-[var(--text-primary)]">
-                      {resort.name}
-                    </h3>
-                    <span className="mono-num text-[11px] text-[var(--text-muted)]">
-                      {formatCents(budget)}
-                    </span>
-                  </div>
-                  <div className="relative mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                    <div
-                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--accent)]/40"
-                      style={{ width: `${projectedPct}%` }}
-                    />
-                    <div
-                      className={`absolute inset-y-0 left-0 rounded-full ${
-                        (resort.remainingCents ?? 0) < 0
-                          ? "bg-rose-500"
-                          : "bg-[var(--accent)]"
-                      }`}
-                      style={{ width: `${spentPct}%` }}
-                    />
-                  </div>
-                  <div className="mono-num mt-2 grid grid-cols-3 gap-2 text-[10px] text-[var(--text-muted)]">
-                    <div>
-                      <span className="block">Spent</span>
-                      <span className="text-[var(--text-primary)]">
-                        {formatCents(spent)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block">Projected</span>
-                      <span className="text-[var(--text-primary)]">
-                        {formatCents(projected)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block">Remaining</span>
-                      <span
-                        className={
-                          (resort.remainingCents ?? 0) < 0
-                            ? "text-rose-400"
-                            : "text-[var(--text-primary)]"
-                        }
-                      >
-                        {formatCents(resort.remainingCents)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {(summary?.resorts ?? []).length === 0 && (
-              <p className="text-xs text-[var(--text-muted)]">
-                No resort budgets yet. Use “Edit resorts” to add one.
-              </p>
-            )}
-          </div>
-        </section>
-
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-[var(--text-primary)]">
-              Accounts
-            </h2>
-            <button
-              type="button"
-              onClick={() => {
-                setCatalogError(null);
-                setCatalogOpen(true);
-              }}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              <Wallet className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Edit accounts
-            </button>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            {(summary?.accounts ?? []).map((account) => {
-              const balance = account.balanceCents ?? 0;
-              const spent = account.spentCents ?? 0;
-              const spentPct =
-                balance > 0
-                  ? Math.min(100, Math.max(0, (spent / balance) * 100))
-                  : 0;
-              return (
-                <div
-                  key={account.id}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-medium text-[var(--text-primary)]">
-                      {account.name}
-                    </h3>
-                    <span className="mono-num text-[11px] text-[var(--text-muted)]">
-                      {formatCents(balance)}
-                    </span>
-                  </div>
-                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)]"
-                      style={{ width: `${spentPct}%` }}
-                    />
-                  </div>
-                  <div className="mono-num mt-2 flex justify-between text-[10px] text-[var(--text-muted)]">
-                    <span>
-                      Spent{" "}
-                      <span className="text-[var(--text-primary)]">
-                        {formatCents(spent)}
-                      </span>
-                    </span>
-                    <span>
-                      Available{" "}
-                      <span
-                        className={
-                          (account.availableCents ?? 0) < 0
-                            ? "text-rose-400"
-                            : "text-[var(--text-primary)]"
-                        }
-                      >
-                        {formatCents(account.availableCents)}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-            {(summary?.accounts ?? []).length === 0 && (
-              <p className="text-xs text-[var(--text-muted)]">
-                No accounts yet. Use “Edit accounts” to add one.
-              </p>
-            )}
-          </div>
-        </section>
+  const budgetsView =
+    loading && !summary ? (
+      <div
+        role="status"
+        className="flex min-h-0 flex-1 items-center justify-center gap-2 p-8 text-xs text-[var(--text-muted)]"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+        Loading budgets…
       </div>
-    </div>
-  );
+    ) : (
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div className="mx-auto max-w-4xl space-y-6">
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-xs font-medium text-[var(--text-primary)]">
+                Budget areas
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setCatalogError(null);
+                  setCatalogOpen(true);
+                }}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Edit budget areas
+              </button>
+            </div>
+            <div className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(230px,1fr))]">
+              {(summary?.resorts ?? []).map((resort) => {
+                const budget = resort.budgetCents ?? 0;
+                const spent = resort.spentCents ?? 0;
+                const estimated = resort.projectedCents ?? 0;
+                const remaining = resort.remainingCents ?? 0;
+                const estimatedLeft = resort.projectedRemainingCents ?? 0;
+                const spentPct =
+                  budget > 0 ? Math.min(100, Math.max(0, (spent / budget) * 100)) : 0;
+                const estimatedPct =
+                  budget > 0
+                    ? Math.min(100, Math.max(0, (estimated / budget) * 100))
+                    : 0;
+                const overBudget = remaining < 0 || estimatedLeft < 0;
+                return (
+                  <div
+                    key={resort.id}
+                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {resort.name}
+                      </h3>
+                      <span className="mono-num shrink-0 text-[11px] text-[var(--text-muted)]">
+                        {formatCents(budget)}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-3 text-[10px] text-[var(--text-muted)]">
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-3 rounded-full bg-[var(--accent)]/35"
+                        />
+                        Estimated
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-3 rounded-full ${
+                            overBudget
+                              ? "bg-[var(--status-danger)]"
+                              : "bg-[var(--accent)]"
+                          }`}
+                        />
+                        Actual spent
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`${resort.name}: ${formatCents(spent)} spent of ${formatCents(budget)} budget`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(spentPct)}
+                      className="relative mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]"
+                    >
+                      <div
+                        className="absolute inset-y-0 left-0 rounded-full bg-[var(--accent)]/35"
+                        style={{ width: `${estimatedPct}%` }}
+                      />
+                      <div
+                        className={`absolute inset-y-0 left-0 rounded-full ${
+                          overBudget
+                            ? "bg-[var(--status-danger)]"
+                            : "bg-[var(--accent)]"
+                        }`}
+                        style={{ width: `${spentPct}%` }}
+                      />
+                    </div>
+                    <div className="mono-num mt-2 grid grid-cols-2 gap-2 text-[10px] text-[var(--text-muted)]">
+                      <div>
+                        <span className="block">Spent</span>
+                        <span className="text-[var(--text-primary)]">
+                          {formatCents(spent)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block">Estimated</span>
+                        <span className="text-[var(--text-primary)]">
+                          {formatCents(estimated)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block">Remaining</span>
+                        <span
+                          className={
+                            remaining < 0
+                              ? "text-[var(--status-danger-text)]"
+                              : "text-[var(--text-primary)]"
+                          }
+                        >
+                          {formatCents(remaining)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block">Est. remaining</span>
+                        <span
+                          className={
+                            estimatedLeft < 0
+                              ? "text-[var(--status-danger-text)]"
+                              : "text-[var(--text-primary)]"
+                          }
+                        >
+                          {formatCents(estimatedLeft)}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResortFilter(resort.id);
+                        setStatusFilter("all");
+                        setViewTab("orders");
+                      }}
+                      className="mt-2 text-[10px] font-medium text-[var(--accent-text)] hover:underline"
+                    >
+                      View orders →
+                    </button>
+                  </div>
+                );
+              })}
+              {(summary?.resorts ?? []).length === 0 && (
+                <p className="text-xs text-[var(--text-muted)]">
+                  No budget areas yet. Use “Edit budget areas” to add one.
+                </p>
+              )}
+            </div>
+          </section>
+
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-xs font-medium text-[var(--text-primary)]">
+                Accounts
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setCatalogError(null);
+                  setCatalogOpen(true);
+                }}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Wallet className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Edit accounts
+              </button>
+            </div>
+            <div className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(230px,1fr))]">
+              {(summary?.accounts ?? []).map((account) => {
+                const balance = account.balanceCents ?? 0;
+                const spent = account.spentCents ?? 0;
+                const available = account.availableCents ?? 0;
+                const spentPct =
+                  balance > 0
+                    ? Math.min(100, Math.max(0, (spent / balance) * 100))
+                    : 0;
+                const overdrawn = available < 0;
+                return (
+                  <div
+                    key={account.id}
+                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {account.name}
+                      </h3>
+                      <span className="mono-num shrink-0 text-[11px] text-[var(--text-muted)]">
+                        {formatCents(balance)}
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`${account.name}: ${formatCents(spent)} spent of ${formatCents(balance)} balance`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(spentPct)}
+                      className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]"
+                    >
+                      <div
+                        className={`h-full rounded-full ${
+                          overdrawn
+                            ? "bg-[var(--status-danger)]"
+                            : "bg-[var(--accent)]"
+                        }`}
+                        style={{ width: `${spentPct}%` }}
+                      />
+                    </div>
+                    <div className="mono-num mt-2 flex justify-between text-[10px] text-[var(--text-muted)]">
+                      <span>
+                        Spent{" "}
+                        <span className="text-[var(--text-primary)]">
+                          {formatCents(spent)}
+                        </span>
+                      </span>
+                      <span>
+                        Available{" "}
+                        <span
+                          className={
+                            overdrawn
+                              ? "text-[var(--status-danger-text)]"
+                              : "text-[var(--text-primary)]"
+                          }
+                        >
+                          {formatCents(available)}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+              {(summary?.accounts ?? []).length === 0 && (
+                <p className="text-xs text-[var(--text-muted)]">
+                  No accounts yet. Use “Edit accounts” to add one.
+                </p>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    );
 
   const counts = summary?.counts;
 
@@ -1468,7 +1651,7 @@ export function OrdersView({
       moduleId="orders"
       headerLeft={
         <h1 className="text-[13px] font-medium text-[var(--text-primary)]">
-          Bestellungen
+          Orders
         </h1>
       }
       headerRight={
@@ -1479,6 +1662,7 @@ export function OrdersView({
               strokeWidth={1.5}
             />
             <input
+              ref={searchRef}
               type="text"
               aria-label="Search orders"
               value={search}
@@ -1495,6 +1679,7 @@ export function OrdersView({
           <div
             role="toolbar"
             aria-label="Order actions"
+            onKeyDown={handleToolbarKeyDown}
             className="flex items-center gap-1"
           >
             <IconButton
@@ -1545,14 +1730,23 @@ export function OrdersView({
           <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
         )}
 
-        <div className="grid shrink-0 grid-cols-2 divide-y divide-[var(--border-hairline)] border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] sm:grid-cols-4 sm:divide-x sm:divide-y-0 lg:grid-cols-7">
+        <div
+          role="group"
+          aria-label="Order summary counters"
+          className="flex shrink-0 divide-x divide-[var(--border-hairline)] overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)]"
+        >
           <button
             type="button"
+            aria-pressed={viewTab === "orders" && statusFilter === "all"}
             onClick={() => {
               setViewTab("orders");
               setStatusFilter("all");
             }}
-            className="px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+            className={`min-w-[108px] flex-1 shrink-0 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
+              viewTab === "orders" && statusFilter === "all"
+                ? "bg-[var(--bg-elevated)]"
+                : ""
+            }`}
           >
             <p className="text-[11px] font-medium text-[var(--text-muted)]">
               Total orders
@@ -1561,16 +1755,20 @@ export function OrdersView({
               {counts?.total ?? orders.length}
             </p>
           </button>
-          {(["open", "approved", "ordered", "paid", "received"] as const).map(
-            (status) => (
+          {STATUS_ORDER.map((status) => {
+            const active = viewTab === "orders" && statusFilter === status;
+            return (
               <button
                 key={status}
                 type="button"
+                aria-pressed={active}
                 onClick={() => {
                   setViewTab("orders");
                   setStatusFilter(status);
                 }}
-                className="px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                className={`min-w-[108px] flex-1 shrink-0 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
+                  active ? "bg-[var(--bg-elevated)]" : ""
+                }`}
               >
                 <p className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                   <span
@@ -1582,9 +1780,9 @@ export function OrdersView({
                   {counts?.[status] ?? statusCount(status)}
                 </p>
               </button>
-            ),
-          )}
-          <div className="px-3 py-1.5">
+            );
+          })}
+          <div className="min-w-[124px] flex-1 shrink-0 px-3 py-1.5">
             <p className="text-[11px] font-medium text-[var(--text-muted)]">
               Estimated total
             </p>
@@ -1630,7 +1828,15 @@ export function OrdersView({
           budgetsView
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto">
-            {filteredOrders.length === 0 ? (
+            {loading && orders.length === 0 ? (
+              <div
+                role="status"
+                className="flex h-full items-center justify-center gap-2 p-8 text-xs text-[var(--text-muted)]"
+              >
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+                Loading orders…
+              </div>
+            ) : filteredOrders.length === 0 ? (
               <div className="flex h-full items-center justify-center p-8 text-center">
                 <div>
                   <ClipboardList
@@ -1645,9 +1851,9 @@ export function OrdersView({
                   <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
                     {orders.length === 0
                       ? "Create the first order request to get started."
-                      : "Try clearing the search or selecting another status."}
+                      : "Try clearing the search or filters."}
                   </p>
-                  {orders.length === 0 && (
+                  {orders.length === 0 ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -1659,22 +1865,47 @@ export function OrdersView({
                       <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
                       New order
                     </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch("");
+                        setStatusFilter("all");
+                        setResortFilter("all");
+                      }}
+                      className="mt-3 inline-flex h-8 items-center rounded-md border border-[var(--border-strong)] px-3 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Clear filters
+                    </button>
                   )}
                 </div>
               </div>
             ) : (
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {filteredOrders.map((order) => (
+              <div
+                className="divide-y divide-[var(--border-subtle)]"
+                onKeyDown={handleOrderListKeyDown}
+              >
+                {filteredOrders.map((order) => {
+                  const selected = selectedOrderId === order.id;
+                  return (
                   <button
                     key={order.id}
                     type="button"
+                    data-order-id={order.id}
+                    aria-current={selected ? "true" : undefined}
                     onClick={() => selectOrder(order)}
-                    className={`flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] ${
-                      selectedOrderId === order.id
+                    className={`relative flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] ${
+                      selected
                         ? "bg-[var(--bg-elevated)]"
                         : ""
                     }`}
                   >
+                    {selected && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r bg-[var(--accent)]"
+                      />
+                    )}
                     <span className="mono-num w-8 shrink-0 text-[11px] text-[var(--text-muted)]">
                       {order.number ? `#${order.number}` : "—"}
                     </span>
@@ -1716,7 +1947,8 @@ export function OrdersView({
                       {ORDER_STATUS_LABELS[order.status]}
                     </span>
                   </button>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1726,7 +1958,7 @@ export function OrdersView({
       {orderDraft && (
         <Modal
           ariaLabel={orderDraft.id ? "Edit order" : "New order"}
-          onClose={() => setOrderDraft(null)}
+          onClose={requestCloseOrderDraft}
         >
           <form
             onSubmit={(event) => {
@@ -1738,14 +1970,34 @@ export function OrdersView({
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <h2 className="text-sm font-medium text-[var(--text-primary)]">
                 {orderDraft.id ? "Edit order" : "New order"}
+                {isOrderDraftDirty && (
+                  <span className="ml-2 text-[10px] font-normal text-[var(--text-muted)]">
+                    Unsaved changes
+                  </span>
+                )}
               </h2>
-              <IconButton
-                label="Close dialog"
-                size="xs"
-                onClick={() => setOrderDraft(null)}
-              >
-                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-              </IconButton>
+              {confirmDiscardOrder ? (
+                <InlineDeleteConfirm
+                  armed
+                  onArm={() => setConfirmDiscardOrder(true)}
+                  onCancel={() => setConfirmDiscardOrder(false)}
+                  onConfirm={() => {
+                    setConfirmDiscardOrder(false);
+                    setOrderDraft(null);
+                  }}
+                  label="Discard unsaved order changes"
+                  confirmLabel="Discard"
+                  compact
+                />
+              ) : (
+                <IconButton
+                  label="Close dialog"
+                  size="xs"
+                  onClick={requestCloseOrderDraft}
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </IconButton>
+              )}
             </div>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
               {orderFormError && (
@@ -1813,7 +2065,7 @@ export function OrdersView({
                     className={`${inputClass} mono-num`}
                   />
                 </Field>
-                <Field id="order-resort" label="Resort">
+                <Field id="order-resort" label="Budget area">
                   <select
                     id="order-resort"
                     value={orderDraft.resortId}
@@ -1822,7 +2074,7 @@ export function OrdersView({
                     }
                     className={inputClass}
                   >
-                    <option value="">No resort</option>
+                    <option value="">No budget area</option>
                     {resorts.map((resort) => (
                       <option key={resort.id} value={resort.id}>
                         {resort.name}
@@ -1856,7 +2108,21 @@ export function OrdersView({
                       })
                     }
                     className={`${inputClass} mono-num`}
-                    placeholder="0,00"
+                    placeholder="0.00"
+                  />
+                </Field>
+                <Field id="order-invoice-received" label="Invoice received">
+                  <input
+                    id="order-invoice-received"
+                    type="date"
+                    value={orderDraft.invoiceReceived}
+                    onChange={(event) =>
+                      setOrderDraft({
+                        ...orderDraft,
+                        invoiceReceived: event.target.value,
+                      })
+                    }
+                    className={`${inputClass} mono-num`}
                   />
                 </Field>
                 <Field id="order-order-type" label="Order type">
@@ -1921,7 +2187,7 @@ export function OrdersView({
             <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-4 py-3">
               <button
                 type="button"
-                onClick={() => setOrderDraft(null)}
+                onClick={requestCloseOrderDraft}
                 className="h-8 rounded-md border border-[var(--border-strong)] px-3 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 Cancel
@@ -1951,9 +2217,9 @@ export function OrdersView({
               event.preventDefault();
               void handleTransitionSubmit();
             }}
-            className="w-[min(520px,92vw)]"
+            className="flex max-h-[80vh] w-[min(520px,92vw)] flex-col"
           >
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <div>
                 <h2 className="text-sm font-medium text-[var(--text-primary)]">
                   {ORDER_ACTION_LABELS[transitionState.action]}
@@ -1973,7 +2239,7 @@ export function OrdersView({
                 <X className="h-3.5 w-3.5" strokeWidth={1.5} />
               </IconButton>
             </div>
-            <div className="space-y-3 p-4">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
               {transitionError && (
                 <ErrorBanner
                   error={transitionError}
@@ -2058,7 +2324,7 @@ export function OrdersView({
                           })
                         }
                         className={`${inputClass} mono-num`}
-                        placeholder="0,00"
+                        placeholder="0.00"
                       />
                     </Field>
                     <Field id="transition-company" label="Company">
@@ -2164,7 +2430,7 @@ export function OrdersView({
                 )}
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-4 py-3">
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-4 py-3">
               <button
                 type="button"
                 onClick={() => {
@@ -2188,7 +2454,13 @@ export function OrdersView({
       )}
 
       {catalogOpen && (
-        <Modal ariaLabel="Resorts and accounts" onClose={() => setCatalogOpen(false)}>
+        <Modal
+          ariaLabel="Budget areas and accounts"
+          onClose={() => {
+            setArmedCatalogDelete(null);
+            setCatalogOpen(false);
+          }}
+        >
           <div className="flex max-h-[80vh] w-[min(760px,94vw)] flex-col">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <h2 className="text-sm font-medium text-[var(--text-primary)]">
@@ -2211,7 +2483,7 @@ export function OrdersView({
               )}
               <section>
                 <h3 className="mb-2 text-xs font-medium text-[var(--text-primary)]">
-                  Resorts
+                  Budget areas
                 </h3>
                 <div className="space-y-1.5">
                   {resorts.map((resort) => (
@@ -2219,8 +2491,14 @@ export function OrdersView({
                       key={resort.id}
                       className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
                     >
-                      <span className="text-xs text-[var(--text-primary)]">
-                        {resort.name}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-xs text-[var(--text-primary)]">
+                          {resort.name}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                          {resortCount(resort.id)}{" "}
+                          {resortCount(resort.id) === 1 ? "order" : "orders"}
+                        </span>
                       </span>
                       <span className="flex items-center gap-2">
                         <span className="mono-num text-[11px] text-[var(--text-muted)]">
@@ -2228,7 +2506,7 @@ export function OrdersView({
                         </span>
                         <button
                           type="button"
-                          aria-label={`Edit resort ${resort.name}`}
+                          aria-label={`Edit budget area ${resort.name}`}
                           onClick={() =>
                             setResortDraft({
                               id: resort.id,
@@ -2240,14 +2518,23 @@ export function OrdersView({
                         >
                           <Pencil className="h-3 w-3" strokeWidth={1.5} />
                         </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete resort ${resort.name}`}
-                          onClick={() => void handleDeleteResort(resort.id)}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                        </button>
+                        <InlineDeleteConfirm
+                          armed={armedCatalogDelete === `resort:${resort.id}`}
+                          onArm={() =>
+                            setArmedCatalogDelete(`resort:${resort.id}`)
+                          }
+                          onCancel={() => setArmedCatalogDelete(null)}
+                          onConfirm={() => void handleDeleteResort(resort.id)}
+                          label={
+                            resortCount(resort.id) > 0
+                              ? `Delete budget area ${resort.name}; ${resortCount(resort.id)} linked orders will be unassigned`
+                              : `Delete budget area ${resort.name}`
+                          }
+                          triggerIcon={
+                            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                          }
+                          compact
+                        />
                       </span>
                     </div>
                   ))}
@@ -2261,18 +2548,18 @@ export function OrdersView({
                 >
                   <input
                     type="text"
-                    aria-label="Resort name"
+                    aria-label="Budget area name"
                     value={resortDraft.name}
                     onChange={(event) =>
                       setResortDraft({ ...resortDraft, name: event.target.value })
                     }
                     className={inputClass}
-                    placeholder="Resort name"
+                    placeholder="Budget area name"
                   />
                   <input
                     type="text"
                     inputMode="decimal"
-                    aria-label="Resort budget"
+                    aria-label="Budget area budget"
                     value={resortDraft.budget}
                     onChange={(event) =>
                       setResortDraft({ ...resortDraft, budget: event.target.value })
@@ -2284,7 +2571,7 @@ export function OrdersView({
                     type="submit"
                     className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
                   >
-                    {resortDraft.id ? "Update" : "Add resort"}
+                    {resortDraft.id ? "Update" : "Add budget area"}
                   </button>
                   {resortDraft.id && (
                     <button
@@ -2310,8 +2597,16 @@ export function OrdersView({
                       key={account.id}
                       className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
                     >
-                      <span className="text-xs text-[var(--text-primary)]">
-                        {account.name}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-xs text-[var(--text-primary)]">
+                          {account.name}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                          {accountOrderCount(account.id)}{" "}
+                          {accountOrderCount(account.id) === 1
+                            ? "order"
+                            : "orders"}
+                        </span>
                       </span>
                       <span className="flex items-center gap-2">
                         <span className="mono-num text-[11px] text-[var(--text-muted)]">
@@ -2331,14 +2626,23 @@ export function OrdersView({
                         >
                           <Pencil className="h-3 w-3" strokeWidth={1.5} />
                         </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete account ${account.name}`}
-                          onClick={() => void handleDeleteAccount(account.id)}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                        </button>
+                        <InlineDeleteConfirm
+                          armed={armedCatalogDelete === `account:${account.id}`}
+                          onArm={() =>
+                            setArmedCatalogDelete(`account:${account.id}`)
+                          }
+                          onCancel={() => setArmedCatalogDelete(null)}
+                          onConfirm={() => void handleDeleteAccount(account.id)}
+                          label={
+                            accountOrderCount(account.id) > 0
+                              ? `Delete account ${account.name}; ${accountOrderCount(account.id)} linked orders will be unassigned`
+                              : `Delete account ${account.name}`
+                          }
+                          triggerIcon={
+                            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                          }
+                          compact
+                        />
                       </span>
                     </div>
                   ))}
@@ -2402,7 +2706,13 @@ export function OrdersView({
       )}
 
       {templatesOpen && (
-        <Modal ariaLabel="Standard orders" onClose={() => setTemplatesOpen(false)}>
+        <Modal
+          ariaLabel="Standard orders"
+          onClose={() => {
+            setArmedCatalogDelete(null);
+            setTemplatesOpen(false);
+          }}
+        >
           <div className="flex max-h-[80vh] w-[min(640px,94vw)] flex-col">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
               <h2 className="text-sm font-medium text-[var(--text-primary)]">
@@ -2464,14 +2774,19 @@ export function OrdersView({
                       >
                         Use template
                       </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete standard order ${template.title}`}
-                        onClick={() => void handleDeleteTemplate(template.id)}
-                        className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      </button>
+                      <InlineDeleteConfirm
+                        armed={armedCatalogDelete === `template:${template.id}`}
+                        onArm={() =>
+                          setArmedCatalogDelete(`template:${template.id}`)
+                        }
+                        onCancel={() => setArmedCatalogDelete(null)}
+                        onConfirm={() => void handleDeleteTemplate(template.id)}
+                        label={`Delete standard order ${template.title}`}
+                        triggerIcon={
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        }
+                        compact
+                      />
                     </div>
                   </div>
                 ))}
@@ -2529,7 +2844,7 @@ export function OrdersView({
                     placeholder="Estimated cost (EUR)"
                   />
                   <select
-                    aria-label="Template resort"
+                    aria-label="Template budget area"
                     value={templateDraft.resortId}
                     onChange={(event) =>
                       setTemplateDraft({
@@ -2539,7 +2854,7 @@ export function OrdersView({
                     }
                     className={inputClass}
                   >
-                    <option value="">No resort</option>
+                    <option value="">No budget area</option>
                     {resorts.map((resort) => (
                       <option key={resort.id} value={resort.id}>
                         {resort.name}

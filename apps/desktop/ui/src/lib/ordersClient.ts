@@ -126,20 +126,25 @@ export async function deleteStandardOrder(standardOrderId: string): Promise<void
   await commands.deleteStandardOrder(standardOrderId);
 }
 
-/** Formats signed integer cents cleanly for EUR amounts. */
+/** Formats signed integer cents cleanly for EUR amounts (matches FinanceView). */
 export function formatCents(cents: number | null | undefined): string {
   const safe = typeof cents === "number" && Number.isFinite(cents) ? cents : 0;
-  return (safe / 100).toLocaleString("de-DE", {
-    style: "currency",
-    currency: "EUR",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const amount = safe / 100;
+  try {
+    return new Intl.NumberFormat("en-IE", {
+      style: "currency",
+      currency: "EUR",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} EUR`;
+  }
 }
 
 export function formatCentsPlain(cents: number | null | undefined): string {
   const safe = typeof cents === "number" && Number.isFinite(cents) ? cents : 0;
-  return (safe / 100).toFixed(2).replace(".", ",");
+  return (safe / 100).toFixed(2);
 }
 
 /** Parses a human decimal string (e.g. "123.45" or "123,45") into exact integer cents. */

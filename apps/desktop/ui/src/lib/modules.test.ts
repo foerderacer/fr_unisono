@@ -37,7 +37,7 @@ describe("workspace module metadata", () => {
   });
 
   it("keeps existing shortcuts stable and maps Alt+8 to Bestellungen", () => {
-    expect(MODULE_META.orders.label).toBe("Bestellungen");
+    expect(MODULE_META.orders.label).toBe("Orders");
     expect(moduleShortcutTarget(new KeyboardEvent("keydown", { key: "3" }))).toBe(
       "finance",
     );

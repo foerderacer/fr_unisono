@@ -75,7 +75,7 @@ it("lets users hide every module, reopen Settings on restart, and restore the ra
     "Files",
     "Docs",
     "Finance",
-    "Bestellungen",
+    "Orders",
     "3D Printing",
     "Chat",
     "Automations",

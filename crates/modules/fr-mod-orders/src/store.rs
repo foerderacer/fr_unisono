@@ -586,7 +586,7 @@ impl OrdersStore {
     }
 
     pub fn upsert_resort(&self, account_scope: &str, req: UpsertResortRequest) -> Result<Resort> {
-        let name = validate_catalog_name(&req.name, "Resort")?;
+        let name = validate_catalog_name(&req.name, "Budget area")?;
         check_cents(req.budget_cents, "Budget")?;
         let now = Utc::now();
         let conn = self
@@ -611,7 +611,7 @@ impl OrdersStore {
             .map_err(sqlite_err)?;
         if duplicate.is_some() {
             return Err(FrError::InvalidInput(format!(
-                "A resort named '{name}' already exists."
+                "A budget area named '{name}' already exists."
             )));
         }
         let id = match requested_id {

@@ -38,7 +38,7 @@ export const MODULE_META: Record<
   files: { label: "Files", shortcut: `${NAV_MOD_KEY}1`, icon: Folder },
   docs: { label: "Docs", shortcut: `${NAV_MOD_KEY}2`, icon: BookOpen },
   finance: { label: "Finance", shortcut: `${NAV_MOD_KEY}3`, icon: Landmark },
-  orders: { label: "Bestellungen", shortcut: `${NAV_MOD_KEY}8`, icon: ClipboardList },
+  orders: { label: "Orders", shortcut: `${NAV_MOD_KEY}8`, icon: ClipboardList },
   slicer: { label: "3D Printing", shortcut: `${NAV_MOD_KEY}4`, icon: Box },
   talk: { label: "Chat", shortcut: `${NAV_MOD_KEY}5`, icon: MessageSquare },
   automation: { label: "Automations", shortcut: `${NAV_MOD_KEY}6`, icon: Workflow },

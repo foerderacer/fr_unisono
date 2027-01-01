@@ -108,9 +108,9 @@ function createBrowserPreviewOverview(): WorkspaceOverview_Serialize {
       },
       {
         id: "orders",
-        name: "Bestellungen",
+        name: "Orders",
         description:
-          "Track purchase orders from request to approval, ordering, payment, and receipt with resort budgets and account balances.",
+          "Track purchase orders from request to approval, ordering, payment, and receipt with budget areas and account balances.",
         icon: "clipboard-list",
         version: "0.2.0",
         status: "active",

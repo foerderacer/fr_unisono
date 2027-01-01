@@ -43,7 +43,7 @@ impl McpToolHandler for OrdersListTool {
         "orders_list"
     }
     fn description(&self) -> &str {
-        "List purchase orders recorded in the workspace Bestellungen module."
+        "List purchase orders recorded in the workspace Orders module."
     }
     fn module_id(&self) -> &str {
         "orders"
@@ -72,7 +72,7 @@ impl McpToolHandler for OrdersSummaryTool {
         "orders_summary"
     }
     fn description(&self) -> &str {
-        "Return order status counts, resort budget totals and account balances for the workspace."
+        "Return order status counts, budget area totals and account balances for the workspace."
     }
     fn module_id(&self) -> &str {
         "orders"
@@ -101,7 +101,7 @@ impl McpToolHandler for OrdersListResortsTool {
         "orders_list_resorts"
     }
     fn description(&self) -> &str {
-        "List resort budget buckets defined in the Bestellungen module."
+        "List budget areas (resorts) defined in the Orders module."
     }
     fn module_id(&self) -> &str {
         "orders"
@@ -130,7 +130,7 @@ impl McpToolHandler for OrdersListAccountsTool {
         "orders_list_accounts"
     }
     fn description(&self) -> &str {
-        "List accounts (payment sources) defined in the Bestellungen module."
+        "List accounts (payment sources) defined in the Orders module."
     }
     fn module_id(&self) -> &str {
         "orders"
@@ -159,7 +159,7 @@ impl McpToolHandler for OrdersCreateTool {
         "orders_create"
     }
     fn description(&self) -> &str {
-        "Create a new purchase order request in the Bestellungen module (requires user approval)."
+        "Create a new purchase order request in the Orders module (requires user approval)."
     }
     fn module_id(&self) -> &str {
         "orders"

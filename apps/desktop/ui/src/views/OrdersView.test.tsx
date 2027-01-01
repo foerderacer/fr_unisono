@@ -112,7 +112,7 @@ describe("OrdersView", () => {
     await renderView();
     expect(host.textContent).toContain("Carbon fiber sheets 3K twill");
     expect(host.textContent).toContain("PLA filament spool bundle");
-    expect(host.textContent).toContain("Bestellungen");
+    expect(host.textContent).toContain("Orders");
 
     const approvedFilter = [
       ...host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"),
@@ -123,7 +123,7 @@ describe("OrdersView", () => {
     expect(host.textContent).not.toContain("Carbon fiber sheets 3K twill");
 
     await clickButton("Budgets");
-    expect(host.textContent).toContain("Resort budgets");
+    expect(host.textContent).toContain("Budget areas");
     expect(host.textContent).toContain("Werkstatt");
     expect(host.textContent).toContain("F&E Konto");
   });
