@@ -863,6 +863,85 @@ fn legacy_null_and_empty_attachment_ids_are_reconciled_before_unique_index() {
 }
 
 #[test]
+fn legacy_accepted_label_cannot_move_to_an_automatic_ledger_link() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    let db = ledger.conn.lock().unwrap();
+    db.execute_batch(
+        "DROP INDEX finance_candidate_identity;
+         INSERT INTO finance_entries
+         (id,account_scope,kind,vendor,description,category,amount_cents,currency,entry_date,status,created_at,updated_at)
+         VALUES ('live','a','invoice','supplier','','General',11900,'EUR','2026','pending','2026','2026');
+         INSERT INTO finance_candidates
+         (id,scope,mailbox,message_id,sender,subject,received,reason,decision,entry_id,attachment_id,auto_added)
+         VALUES ('old','a','box','m','supplier','Invoice','2026','Body','entry','deleted',NULL,0),
+                ('current','a','box','m','supplier','Invoice','2026','Body','auto','live','',1);
+         INSERT INTO finance_mail_labels VALUES ('old',1,'accepted');"
+    ).unwrap();
+    initialize(&db).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM finance_mail_labels WHERE kind='accepted'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT entry_id FROM finance_candidates", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "live"
+    );
+}
+
+#[test]
+fn upgrade_stages_only_missing_siblings_once_and_preserves_checkpoint() {
+    let ledger = FinanceLedger::open(":memory:").unwrap();
+    ledger.save_page("a", &login(), page(), false).unwrap();
+    let db = ledger.conn.lock().unwrap();
+    db.execute_batch("DELETE FROM finance_meta WHERE key='mixed_attachments_v1';
+        UPDATE finance_candidates SET decision='dismissed',
+        attachments_json=json_insert(attachments_json,'$[#]',json_object('id','missing','name','scan.pdf','content_type','application/pdf'))
+        WHERE message_id='two';").unwrap();
+    initialize(&db).unwrap();
+    let json: String = db
+        .query_row(
+            "SELECT attachments_json FROM finance_mail_staging WHERE message_id='two'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let files: Vec<Attachment> = serde_json::from_str(&json).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].id, "missing");
+    db.execute_batch("DELETE FROM finance_mail_staging")
+        .unwrap();
+    initialize(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM finance_mail_staging", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT decision FROM finance_candidates WHERE message_id='two'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "dismissed"
+    );
+    assert_eq!(
+        db.query_row("SELECT cursor FROM finance_mail", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "checkpoint"
+    );
+}
+
+#[test]
 fn named_invoice_does_not_hide_a_second_neutral_attachment() {
     let ledger = FinanceLedger::open(":memory:").unwrap();
     let mut batch = page();

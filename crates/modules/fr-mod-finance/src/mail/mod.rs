@@ -272,10 +272,12 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
            LEFT JOIN finance_entries e ON e.id=c.entry_id AND e.account_scope=c.scope
            LEFT JOIN finance_mail_labels l ON l.candidate=c.id;
          DELETE FROM candidate_merge WHERE id=winner;
+         -- Never transfer manual acceptance between candidates. The original
+         -- evidence must belong to the surviving row and its own ledger link.
          INSERT OR IGNORE INTO finance_mail_labels(candidate,invoice,kind)
            SELECT m.winner,l.invoice,l.kind FROM candidate_merge m
            JOIN finance_mail_labels l ON l.candidate=m.id
-           ORDER BY (l.kind='accepted') DESC,m.id;
+           WHERE l.kind='ranking' ORDER BY m.id;
          DELETE FROM finance_mail_labels WHERE candidate IN (SELECT id FROM candidate_merge);
          DELETE FROM finance_candidates WHERE id IN (SELECT id FROM candidate_merge);
          DROP TABLE candidate_merge;
@@ -351,7 +353,97 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
-    Ok(())
+    backfill_mixed_attachments(conn)
+}
+
+/// Older builds checkpointed the whole message after matching one file.
+/// Queue unseen siblings once from cached metadata, without replaying mail or
+/// changing existing reviews, retry timers, or Exchange sync cursors.
+fn backfill_mixed_attachments(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+    if tx
+        .execute(
+            "INSERT OR IGNORE INTO finance_meta(key,value) VALUES ('mixed_attachments_v1','1')",
+            [],
+        )
+        .map_err(sqlite_err)?
+        == 0
+    {
+        return Ok(());
+    }
+    {
+        let mut query = tx
+            .prepare(
+                "SELECT scope,mailbox,message_id,sender,subject,received,body,attachments_json
+             FROM finance_candidates WHERE attachments_json IS NOT NULL AND attachments_json!='[]'
+             ORDER BY scope,mailbox,message_id, length(attachments_json) DESC,id",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = query.query([]).map_err(sqlite_err)?;
+        let mut previous = None;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let key = (
+                row.get::<_, String>(0).map_err(sqlite_err)?,
+                row.get::<_, String>(1).map_err(sqlite_err)?,
+                row.get::<_, String>(2).map_err(sqlite_err)?,
+            );
+            if previous.as_ref() == Some(&key) {
+                continue;
+            }
+            let Ok(files) = serde_json::from_str::<Vec<Attachment>>(
+                &row.get::<_, String>(7).map_err(sqlite_err)?,
+            ) else {
+                continue;
+            };
+            previous = Some(key.clone());
+            if files.iter().filter(|a| a.is_document()).count() < 2 {
+                continue;
+            }
+            let (scope, mailbox, message_id) = key;
+            let mut existing = tx.prepare_cached(
+                "SELECT attachment_id FROM finance_candidates WHERE scope=?1 AND mailbox=?2 AND message_id=?3"
+            ).map_err(sqlite_err)?;
+            let ids = existing
+                .query_map(params![scope, mailbox, message_id], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .map_err(sqlite_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sqlite_err)?;
+            let primary = analysis::best_attachment(&files);
+            let remaining: Vec<_> = files
+                .iter()
+                .filter(|a| {
+                    a.is_document()
+                        && !ids.iter().any(|id| {
+                            id.as_deref().or_else(|| primary.map(|p| p.id.as_str())) == Some(&a.id)
+                        })
+                })
+                .collect();
+            if remaining.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO finance_mail_staging
+                 (id,scope,mailbox,message_id,sender,subject,received,body,attachments_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+                params![
+                    Uuid::new_v4().to_string(),
+                    scope,
+                    mailbox,
+                    message_id,
+                    row.get::<_, String>(3).map_err(sqlite_err)?,
+                    row.get::<_, String>(4).map_err(sqlite_err)?,
+                    row.get::<_, String>(5).map_err(sqlite_err)?,
+                    row.get::<_, Option<String>>(6).map_err(sqlite_err)?,
+                    serde_json::to_string(&remaining)?
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+    }
+    tx.commit().map_err(sqlite_err)
 }
 
 static JEV_REQUEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

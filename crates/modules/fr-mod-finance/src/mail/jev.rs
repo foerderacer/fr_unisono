@@ -184,6 +184,27 @@ pub(super) fn state_text(
     document_text: &str,
 ) -> String {
     let clean = |text: &str| limit(&redact_ibans(text), 10_000);
+    // XML markup, attributes and raw entities are not classification input.
+    // Omit broken/truncated XML rather than forwarding the original on parse failure.
+    let document = if fields.structured
+        || document_text
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with('<')
+    {
+        roxmltree::Document::parse(document_text)
+            .map(|doc| {
+                let text = doc
+                    .descendants()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                clean(&text)
+            })
+            .unwrap_or_default()
+    } else {
+        clean(document_text)
+    };
     let summary = json!({
         "email": {
             "subject": clean(subject),
@@ -202,11 +223,11 @@ pub(super) fn state_text(
             "prepaid": fields.prepaid_cents,
             "duePayable": fields.due_payable_cents,
             "payableRounding": fields.payable_rounding_cents,
-            "currency": fields.currency,
-            "issueDate": fields.issue_date,
-            "dueDate": fields.due_date,
+            "currency": fields.currency.as_deref().filter(|c| super::document::supported_currency(c)),
+            "issueDate": fields.issue_date.as_deref().map(clean),
+            "dueDate": fields.due_date.as_deref().map(clean),
         },
-        "documentText": clean(document_text),
+        "documentText": document,
     });
     summary.to_string()
 }
@@ -218,6 +239,21 @@ fn limit(text: &str, max: usize) -> String {
 /// Redact even mistyped bank details. Keep offsets in the original UTF-8
 /// string and merge overlapping matches, including consecutive identifiers.
 fn redact_ibans(text: &str) -> String {
+    // Handle numeric references even in pasted XML fragments or plain email.
+    static NUMERIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").expect("numeric reference pattern")
+    });
+    let text = NUMERIC.replace_all(text, |cap: &regex::Captures<'_>| {
+        let value = match cap[1].strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => cap[1].parse(),
+        };
+        value
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or(' ')
+            .to_string()
+    });
     let mut result = String::new();
     let mut last = 0;
     for (start, first) in text.char_indices() {
@@ -232,16 +268,6 @@ fn redact_ibans(text: &str) -> String {
         let Some((_, b)) = chars.next() else { continue };
         if !b.is_ascii_alphabetic()
             || !(0..2).all(|_| chars.next().is_some_and(|(_, c)| c.is_ascii_digit()))
-        {
-            continue;
-        }
-        // Do not mistake the end of "Rechnung 2026" for a country code.
-        // Still recognize compact IBANs adjacent to a label or another IBAN.
-        if start > last
-            && text[..start].ends_with(char::is_alphabetic)
-            && !text.as_bytes()[start..start + 4]
-                .iter()
-                .all(u8::is_ascii_alphanumeric)
         {
             continue;
         }
@@ -361,6 +387,28 @@ mod tests {
             redact_ibans("DE89370400440532013000GB82WEST12345698765432"),
             "[IBAN][IBAN]"
         );
+    }
+
+    #[test]
+    fn serialized_state_masks_unicode_xml_and_untrusted_currency() {
+        let xml = "<Invoice><ID>123</ID><IBAN>DE89&#x33;70400440532013000</IBAN></Invoice>";
+        let fields = super::super::document::InvoiceFields {
+            currency: Some("DE89370400440532013000".into()),
+            ..Default::default()
+        };
+        let payload = state_text(
+            &fields,
+            "ÄDE 89 3704 0044 0532 0130 00",
+            "",
+            "xDE&#56;9 3704 0044 0532 0130 00",
+            xml,
+        );
+        let json: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert!(json["extracted"]["currency"].is_null());
+        assert_eq!(json["email"]["subject"], "Ä[IBAN]");
+        assert_eq!(json["email"]["message"], "x[IBAN]");
+        assert_eq!(json["documentText"], "123 [IBAN]");
+        assert!(!payload.contains("0130") && !payload.contains("&#"));
     }
 
     #[test]

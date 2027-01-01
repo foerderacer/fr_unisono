@@ -9,7 +9,14 @@ use url::Url;
 
 use super::{MailLogin, Message};
 
-const NETWORK: &str = "Couldn't reach Exchange securely. Check the server and your network.";
+pub(super) const NETWORK: &str =
+    "Couldn't reach Exchange securely. Check the server and your network.";
+const TIMEOUT: &str = "Exchange took too long to respond. Try again later.";
+const TEMPORARY: &str = "Exchange couldn't complete the mailbox check. Try again later.";
+
+pub(super) fn retryable(problem: &str) -> bool {
+    matches!(problem, NETWORK | TIMEOUT | TEMPORARY)
+}
 const UNSUPPORTED: &str =
     "This installation can't use Exchange sign-in. Please update the desktop app.";
 const INVALID: &str = "Exchange didn't return the expected mailbox data. Check the mail server.";
@@ -62,7 +69,7 @@ fn transport_error(error: curl::Error) -> &'static str {
     } else if error.is_peer_failed_verification() || error.is_ssl_certproblem() {
         "The mail server's identity couldn't be verified. Check the address with your IT team."
     } else if error.is_operation_timedout() {
-        "Exchange took too long to respond. Try again later."
+        TIMEOUT
     } else if error.is_write_error() {
         OVERSIZED
     } else {
@@ -107,7 +114,8 @@ fn request(conn: &mut Easy, action: &str, content: &str) -> Result<String> {
     match conn.response_code().map_err(|_| NETWORK)? {
         200 => String::from_utf8(body).map_err(|_| INVALID),
         401 | 403 => Err(AUTH),
-        _ => Err("Exchange couldn't complete the mailbox check. Try again later."),
+        408 | 425 | 429 | 500..=599 => Err(TEMPORARY),
+        _ => Err(INVALID),
     }
 }
 
@@ -381,6 +389,13 @@ fn field<'a>(node: Node<'a, '_>, name: &str) -> &'a str {
 fn check(node: Node<'_, '_>) -> Result<()> {
     match field(node, "ResponseCode") {
         "NoError" => Ok(()),
+        "ErrorServerBusy"
+        | "ErrorTimeoutExpired"
+        | "ErrorInternalServerTransientError"
+        | "ErrorMailboxStoreUnavailable"
+        | "ErrorExceededConnectionCount"
+        | "ErrorExceededSubscriptionCount"
+        | "ErrorConnectionFailed" => Err(TEMPORARY),
         "ErrorAccessDenied" | "ErrorImpersonateUserDenied" => Err(AUTH),
         _ => {
             Err("Exchange couldn't read the Inbox. The scan will resume from the last saved batch.")

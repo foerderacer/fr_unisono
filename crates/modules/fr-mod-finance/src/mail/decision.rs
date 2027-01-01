@@ -135,11 +135,32 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             0,
         ),
     }
+    if [
+        fields.net_cents,
+        fields.vat_cents,
+        fields.gross_cents,
+        fields.prepaid_cents,
+        fields.payable_rounding_cents,
+        fields.due_payable_cents,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v.unsigned_abs() > crate::MAX_ABS_AMOUNT_CENTS as u64)
+    {
+        add!(
+            "Amount range",
+            CheckStatus::Warning,
+            "An invoice amount exceeds the ledger limit.",
+            0
+        );
+    }
     if let Some(due) = fields.due_payable_cents {
         let prepaid = fields.prepaid_cents.unwrap_or(0);
         let rounding = fields.payable_rounding_cents.unwrap_or(0);
-        let expected = fields.gross_cents.map(|gross| gross - prepaid + rounding);
-        if expected.is_none() || (expected.unwrap() - due).abs() > 2 {
+        let expected = fields
+            .gross_cents
+            .map(|gross| i128::from(gross) - i128::from(prepaid) + i128::from(rounding));
+        if expected.is_none_or(|value| (value - i128::from(due)).abs() > 2) {
             add!(
                 "Payable balance",
                 CheckStatus::Warning,
@@ -167,7 +188,7 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
     if let (Some(net), Some(vat), Some(gross)) =
         (fields.net_cents, fields.vat_cents, fields.gross_cents)
     {
-        if (net + vat - gross).abs() <= 2 {
+        if (i128::from(net) + i128::from(vat) - i128::from(gross)).abs() <= 2 {
             math_ok = true;
             add!(
                 "Math check",
@@ -340,6 +361,27 @@ mod tests {
             "DE89370400440532013000".into(),
         );
         history
+    }
+
+    #[test]
+    fn extreme_amounts_are_held_for_review_even_if_wrapping_would_balance() {
+        let mut f = invoice();
+        f.net_cents = Some(i64::MAX);
+        f.vat_cents = Some(i64::MAX);
+        f.gross_cents = Some(-2);
+        f.prepaid_cents = Some(i64::MIN);
+        f.payable_rounding_cents = Some(2);
+        f.due_payable_cents = Some(i64::MIN);
+        let result = assess(&f, &verified_history());
+        assert!(!result.auto_add);
+        for name in ["Amount range", "Math check", "Payable balance"] {
+            assert!(
+                result
+                    .checks
+                    .iter()
+                    .any(|c| c.name == name && c.status == CheckStatus::Warning)
+            );
+        }
     }
 
     #[test]

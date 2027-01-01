@@ -337,6 +337,41 @@ impl FinanceLedger {
             .map_err(sqlite_err)
     }
 
+    fn download_failed(&self, scope: &str, item: &Pending, problem: &'static str) {
+        if problem == exchange::AUTH {
+            self.pause_on_auth(scope, problem);
+            return;
+        }
+        let retry = exchange::retryable(problem);
+        let detail = if retry {
+            "Exchange is temporarily unavailable. Finance will retry automatically."
+        } else {
+            "The invoice attachment couldn't be downloaded. Check the original in webmail."
+        };
+        let analysis = StoredAnalysis {
+            score: 0,
+            checks: vec![InvoiceCheck {
+                name: "Attachment".into(),
+                status: CheckStatus::Warning,
+                detail: detail.into(),
+            }],
+            summary: detail.into(),
+            auto_add: false,
+            fields: document::from_email(&item.body, &item.sender, &item.subject).0,
+        };
+        self.store_analysis(
+            scope,
+            &item.id,
+            AnalysisRecord {
+                state: if retry { "retry" } else { "done" },
+                analysis: &analysis,
+                fingerprint: None,
+                attachment_path: None,
+                attachment_name: None,
+            },
+        );
+    }
+
     fn analyze_one(
         &self,
         scope: &str,
@@ -348,7 +383,7 @@ impl FinanceLedger {
         let mut attachments: Vec<Attachment> =
             serde_json::from_str(&item.attachments_json).unwrap_or_default();
         let mut body = item.body.clone();
-        if attachments.is_empty() && !item.message_id.is_empty() {
+        if item.attachments_json.is_empty() && !item.message_id.is_empty() {
             // Older candidates were stored before attachment metadata was cached.
             match exchange::message(login, &item.message_id) {
                 Ok(fresh) => {
@@ -363,11 +398,10 @@ impl FinanceLedger {
                         params![item.id, json, body.chars().take(4000).collect::<String>()],
                     );
                 }
-                Err(problem) if problem == exchange::AUTH => {
-                    self.pause_on_auth(scope, exchange::AUTH);
+                Err(problem) => {
+                    self.download_failed(scope, &item, problem);
                     return None;
                 }
-                Err(_) => (),
             }
         }
         let chosen = choose_attachment(&attachments, item.attachment_id.as_deref());
@@ -376,33 +410,7 @@ impl FinanceLedger {
             Some(att) => match exchange::attachment(login, &att.id) {
                 Ok(data) => Some((att.name.clone(), data)),
                 Err(problem) => {
-                    if problem == exchange::AUTH {
-                        self.pause_on_auth(scope, exchange::AUTH);
-                        // Leave analysis_state NULL so reconnecting retries this candidate.
-                        return None;
-                    }
-                    let analysis = StoredAnalysis {
-                        score: 0,
-                        checks: vec![InvoiceCheck {
-                            name: "Attachment".into(),
-                            status: CheckStatus::Warning,
-                            detail: "The invoice attachment couldn't be downloaded. Check the original in webmail.".into(),
-                        }],
-                        summary: "Review required · attachment unavailable".into(),
-                        auto_add: false,
-                        fields: document::from_email(&body, &item.sender, &item.subject).0,
-                    };
-                    self.store_analysis(
-                        scope,
-                        &item.id,
-                        AnalysisRecord {
-                            state: "done",
-                            analysis: &analysis,
-                            fingerprint: None,
-                            attachment_path: None,
-                            attachment_name: None,
-                        },
-                    );
+                    self.download_failed(scope, &item, problem);
                     return None;
                 }
             },
@@ -535,7 +543,7 @@ impl FinanceLedger {
             scope,
             &item.id,
             AnalysisRecord {
-                state: "done",
+                state: if jev_failed { "retry" } else { "done" },
                 analysis: &analysis,
                 fingerprint: fingerprint.as_deref(),
                 attachment_path: attachment_path.as_deref(),
@@ -544,15 +552,6 @@ impl FinanceLedger {
         );
 
         if jev_failed {
-            // Rate limits and transient API errors must be retried, not treated
-            // as a completed negative classification.
-            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db.execute(
-                "UPDATE finance_candidates
-                 SET analysis_state='retry',analysis_next_try=unixepoch()+60
-                 WHERE id=?1 AND scope=?2",
-                params![item.id, scope],
-            );
             return None;
         }
 
@@ -642,6 +641,7 @@ impl FinanceLedger {
         let _ = db.execute(
             "UPDATE finance_candidates
              SET analysis_state=?3, analysis_json=?4, fingerprint=?5,
+                 analysis_next_try=CASE WHEN ?3='retry' THEN unixepoch()+60 ELSE NULL END,
                  attachment_path=?6, attachment_name=?7, invoice_identity=?8
              WHERE scope=?1 AND id=?2 AND decision IS NULL",
             params![
@@ -700,10 +700,13 @@ fn validated_cache_file(root: &Path, raw: &str) -> Result<(PathBuf, CloudPath)> 
                 .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "xml"))
         })
         .ok_or_else(|| FrError::InvalidInput("The cached attachment is not available.".into()))?;
-    let backend = LocalFsBackend::new(&root);
     let cloud = CloudPath::parse(&format!("/{name}"))?;
-    let entry = block_on(backend.stat(&cloud))?;
-    if entry.size > MAX_CACHE_BYTES as u64 {
+    // LocalFsBackend::stat reads the whole file to compute its ETag.
+    let metadata = fs::metadata(&path)?;
+    if !metadata.is_file() {
+        return Err(invalid("The cached attachment is not a regular file."));
+    }
+    if metadata.len() > MAX_CACHE_BYTES as u64 {
         return Err(FrError::InvalidInput(
             "The attachment is too large to preview here.".into(),
         ));
@@ -1214,6 +1217,29 @@ Gesamtbetrag: 119.00 EUR";
     }
 
     #[test]
+    fn download_errors_retry_only_when_transient() {
+        let ledger = FinanceLedger::open(":memory:").unwrap();
+        ledger.conn.lock().unwrap().execute_batch(
+            "INSERT INTO finance_candidates(id,scope,mailbox,message_id,sender,subject,received,reason)
+             VALUES ('first','a','box','message','vendor','Invoice','2026','subject')"
+        ).unwrap();
+        let pending = || ledger.pending_candidates("a", "box", 5).unwrap();
+        let item = pending().pop().unwrap();
+        ledger.download_failed("a", &item, exchange::NETWORK);
+        assert!(pending().is_empty());
+        ledger
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE finance_candidates SET analysis_next_try=unixepoch()-1")
+            .unwrap();
+        assert_eq!(pending().len(), 1);
+        ledger.download_failed("a", &item, "File no longer available");
+        assert!(pending().is_empty());
+        assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
+    }
+
+    #[test]
     fn auth_pause_stops_background_workers() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
@@ -1272,6 +1298,15 @@ Gesamtbetrag: 119.00 EUR";
             b"%PDF-1.4 sample"
         );
         assert!(read_in_cache(&root, outside.to_str().unwrap()).is_err());
+        let directory = root.join("directory.pdf");
+        fs::create_dir(&directory).unwrap();
+        assert!(validated_cache_file(&root, directory.to_str().unwrap()).is_err());
+        let large = root.join("large.pdf");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_CACHE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(validated_cache_file(&root, large.to_str().unwrap()).is_err());
         let unsafe_file = root.join("Invoice.pdf.exe");
         fs::write(&unsafe_file, b"example").unwrap();
         assert!(validated_cache_file(&root, unsafe_file.to_str().unwrap()).is_err());

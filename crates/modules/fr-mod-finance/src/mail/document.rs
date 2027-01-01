@@ -91,7 +91,7 @@ impl InvoiceFields {
                 ],
             );
         }
-        if self.gross_cents.is_none() {
+        if self.gross_cents.is_none() && !self.structured {
             let (amount, currency) = find_amount(
                 body,
                 &[
@@ -397,8 +397,16 @@ fn from_xml(text: &str) -> InvoiceFields {
         let rounding = f.payable_rounding_cents.unwrap_or(0);
         f.gross_cents = child_text(root, "TaxInclusiveAmount")
             .and_then(cents_with_currency(&mut f.currency))
-            .or_else(|| f.net_cents.zip(f.vat_cents).map(|(net, vat)| net + vat))
-            .or_else(|| payable.map(|p| p + prepaid - rounding));
+            .or_else(|| {
+                f.net_cents
+                    .zip(f.vat_cents)
+                    .and_then(|(net, vat)| net.checked_add(vat))
+            })
+            .or_else(|| {
+                payable.and_then(|p| {
+                    i64::try_from(i128::from(p) + i128::from(prepaid) - i128::from(rounding)).ok()
+                })
+            });
         f.due_payable_cents = payable;
         f.iban = root
             .descendants()
@@ -477,26 +485,38 @@ fn from_xml(text: &str) -> InvoiceFields {
             })
             .map(str::to_owned);
     }
-    let amount_currencies: Vec<String> = root
+    let amounts: Vec<_> = root
         .descendants()
         .filter(|n| {
-            matches!(
-                local_name(*n),
-                "PayableAmount"
-                    | "TaxInclusiveAmount"
-                    | "TaxExclusiveAmount"
-                    | "NetTotalAmount"
-                    | "RoundingAmount"
-                    | "TaxAmount"
-                    | "GrandTotalAmount"
-                    | "TaxBasisTotalAmount"
-                    | "TaxTotalAmount"
-                    | "PrepaidAmount"
-                    | "TotalPrepaidAmount"
-                    | "DuePayableAmount"
-                    | "PayableRoundingAmount"
-            )
+            n.is_element()
+                && matches!(
+                    local_name(*n),
+                    "PayableAmount"
+                        | "TaxInclusiveAmount"
+                        | "TaxExclusiveAmount"
+                        | "NetTotalAmount"
+                        | "RoundingAmount"
+                        | "TaxAmount"
+                        | "GrandTotalAmount"
+                        | "TaxBasisTotalAmount"
+                        | "TaxTotalAmount"
+                        | "PrepaidAmount"
+                        | "TotalPrepaidAmount"
+                        | "DuePayableAmount"
+                        | "PayableRoundingAmount"
+                )
         })
+        .collect();
+    // An unparseable declared total or adjustment must not silently become
+    // a derived total or a zero adjustment, including when outside i64.
+    if amounts
+        .iter()
+        .any(|n| n.text().and_then(parse_xml_cents).is_none())
+    {
+        f.gross_cents = None;
+    }
+    let amount_currencies: Vec<String> = amounts
+        .iter()
         .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
         .collect();
     let declared = child_text(root, "InvoiceCurrencyCode")
@@ -508,13 +528,14 @@ fn from_xml(text: &str) -> InvoiceFields {
     }
     f.currency_mismatch = all_currencies
         .iter()
-        .any(|c| all_currencies.first().is_some_and(|first| first != c));
+        .any(|c| !supported_currency(c) || all_currencies.first().is_some_and(|first| first != c));
     f.currency = declared.or(f.currency).or_else(|| {
         root.descendants()
             .filter_map(|n| n.attribute("currencyID"))
             .next()
             .map(str::to_owned)
     });
+    f.currency = f.currency.filter(|code| supported_currency(code));
     f
 }
 
@@ -797,6 +818,13 @@ fn looks_like_iban(s: &str) -> bool {
         .is_some_and(|re| re.is_match(&compact))
 }
 
+pub(super) fn supported_currency(code: &str) -> bool {
+    matches!(
+        code,
+        "EUR" | "USD" | "GBP" | "CHF" | "DKK" | "SEK" | "NOK" | "PLN"
+    )
+}
+
 fn find_currency(text: &str) -> Option<String> {
     if text.contains('€') {
         Some("EUR".into())
@@ -838,15 +866,14 @@ fn find_amount_filtered(
                 continue;
             }
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
-            const ISOS: [&str; 8] = ["EUR", "USD", "GBP", "CHF", "DKK", "SEK", "NOK", "PLN"];
             let prefix_iso = cap
                 .get(1)
                 .map(|m| m.as_str().trim().to_ascii_uppercase())
-                .filter(|v| ISOS.contains(&v.as_str()));
+                .filter(|v| supported_currency(v));
             let suffix_iso = following
                 .get(..3)
                 .map(|v| v.to_ascii_uppercase())
-                .filter(|v| ISOS.contains(&v.as_str()));
+                .filter(|v| supported_currency(v));
             let direct_currency = cap
                 .get(3)
                 .map(|m| currency_from_symbol(m.as_str()))
@@ -1163,6 +1190,28 @@ mod tests {
             !super::super::decision::assess(&f, &super::super::decision::History::default())
                 .auto_add
         );
+    }
+
+    #[test]
+    fn unrepresentable_ubl_amounts_cannot_be_replaced_by_email_totals() {
+        for values in [
+            "<TaxExclusiveAmount>92233720368547758.07</TaxExclusiveAmount><TaxAmount>1</TaxAmount>",
+            "<PayableAmount>92233720368547758.07</PayableAmount><PrepaidAmount>1</PrepaidAmount>",
+            "<TaxExclusiveAmount>1</TaxExclusiveAmount><TaxAmount>0</TaxAmount><TaxInclusiveAmount>92233720368547758.08</TaxInclusiveAmount>",
+        ] {
+            let xml = format!(
+                "<Invoice><DocumentCurrencyCode>EUR</DocumentCurrencyCode>{values}</Invoice>"
+            );
+            let (f, _) = parse_attachment(
+                "a.xml",
+                "application/xml",
+                xml.as_bytes(),
+                "Total 1.00 EUR",
+                "",
+            );
+            assert!(f.structured);
+            assert_eq!(f.gross_cents, None);
+        }
     }
 
     #[test]
