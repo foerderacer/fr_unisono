@@ -188,10 +188,13 @@ pub(super) fn parse_attachment(
                 fields.scanned = !fields.structured;
             }
             Err(_) => fields.scanned = true,
-            Ok(PdfSource::Pages(count)) => {
+            Ok(PdfSource::Pages {
+                count,
+                possible_scan,
+            }) => {
                 if let Some((extracted, complete)) = pdf_page_text(bytes, count) {
                     (fields, text) = extracted_text(&extracted, body, sender);
-                    fields.incomplete_text |= !complete;
+                    fields.incomplete_text |= !complete || possible_scan;
                 } else {
                     fields.scanned = true;
                 }
@@ -340,7 +343,70 @@ fn trimmed_text(bytes: &[u8]) -> Option<String> {
 
 enum PdfSource {
     Embedded(String),
-    Pages(usize),
+    Pages { count: usize, possible_scan: bool },
+}
+
+// A scan may have a selectable letterhead or footer. Use the painted image
+// area, not the source pixel dimensions or the length of the header. Allow
+// small logos, but hold a page if images together cover over 5% of its area
+// or we cannot establish their size (including nested forms).
+fn page_may_contain_scan(doc: &lopdf::Document, page: lopdf::ObjectId) -> lopdf::Result<bool> {
+    let dict = doc.get_dictionary(page)?;
+    let content = lopdf::content::Content::decode(&doc.get_page_content(page)?)?;
+    let mut scale = 1.0_f64;
+    let mut saved = Vec::new();
+    let mut painted = 0.0;
+    for op in content.operations {
+        match op.operator.as_str() {
+            "q" => saved.push(scale),
+            "Q" => {
+                let Some(previous) = saved.pop() else {
+                    return Ok(true);
+                };
+                scale = previous;
+            }
+            "cm" => {
+                let [a, b, c, d, _, _] = op.operands.as_slice() else {
+                    return Ok(true);
+                };
+                scale *= (f64::from(a.as_float()?) * f64::from(d.as_float()?)
+                    - f64::from(b.as_float()?) * f64::from(c.as_float()?))
+                .abs();
+            }
+            "BI" | "ID" | "EI" => return Ok(true),
+            "Do" => {
+                let [name] = op.operands.as_slice() else {
+                    return Ok(true);
+                };
+                let xobject = dict
+                    .get_deref(b"Resources", doc)?
+                    .as_dict()?
+                    .get_deref(b"XObject", doc)?
+                    .as_dict()?
+                    .get_deref(name.as_name()?, doc)?
+                    .as_stream()?;
+                if xobject.dict.get_deref(b"Subtype", doc)?.as_name()? != b"Image" {
+                    return Ok(true);
+                }
+                painted += scale;
+            }
+            _ => (),
+        }
+    }
+    if painted == 0.0 {
+        return Ok(false);
+    }
+    let key = if dict.has(b"CropBox") {
+        b"CropBox".as_slice()
+    } else {
+        b"MediaBox"
+    };
+    let [x0, y0, x1, y1] = dict.get_deref(key, doc)?.as_array()?.as_slice() else {
+        return Ok(true);
+    };
+    let area =
+        f64::from(x1.as_float()? - x0.as_float()?) * f64::from(y1.as_float()? - y0.as_float()?);
+    Ok(!painted.is_finite() || !area.is_finite() || area <= 0.0 || painted > area * 0.05)
 }
 
 /// A broken or ambiguous attachment tree must never allow visible text or
@@ -423,7 +489,8 @@ fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
         pending.extend(dict.iter().map(|(_, value)| value));
     }
     if files.is_empty() {
-        let count = doc.get_pages().len();
+        let pages = doc.get_pages();
+        let count = pages.len();
         let declared = catalog
             .get_deref(b"Pages", &doc)?
             .as_dict()?
@@ -432,7 +499,13 @@ fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
         if count == 0 || count > 500 || declared != count as i64 {
             return Err(Error::InvalidStream("Unverified PDF page count".into()));
         }
-        return Ok(PdfSource::Pages(count));
+        let possible_scan = pages
+            .values()
+            .any(|id| page_may_contain_scan(&doc, *id).unwrap_or(true));
+        return Ok(PdfSource::Pages {
+            count,
+            possible_scan,
+        });
     }
     // Treat every associated stream as evidence, including platform-specific
     // file variants. A filename or MIME type cannot prove a file is unrelated.
@@ -500,6 +573,36 @@ fn structured_kind(parent: roxmltree::Node<'_, '_>, name: &str) -> DocumentKind 
     }
 }
 
+fn single_child<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    let mut matching = node.children().filter(|n| n.has_tag_name(name));
+    let only = matching.next()?;
+    matching.next().is_none().then_some(only)
+}
+
+// Settlement totals are document-level declarations. Never choose the first
+// of several declarations, or let a nested extension stand in for the header.
+fn settlement_amount(
+    root: roxmltree::Node<'_, '_>,
+    totals: Option<roxmltree::Node<'_, '_>>,
+    names: &[&str],
+    ambiguous: &mut bool,
+) -> Option<i64> {
+    let mut matches = root
+        .descendants()
+        .filter(|n| n.is_element() && names.contains(&local_name(*n)));
+    let amount = matches.next()?;
+    if matches.next().is_some() || amount.parent() != totals || amount.children().count() != 1 {
+        *ambiguous = true;
+        return None;
+    }
+    let parsed = amount.text().and_then(parse_xml_cents);
+    *ambiguous |= parsed.is_none();
+    parsed
+}
+
 fn from_xml(text: &str) -> InvoiceFields {
     let Ok(doc) = XmlDocument::parse(text) else {
         return InvoiceFields::default();
@@ -534,16 +637,21 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        let payable = child_text(root, "PayableAmount").and_then(parse_xml_cents);
-        f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_xml_cents);
-        f.payable_rounding_cents =
-            child_text(root, "PayableRoundingAmount").and_then(parse_xml_cents);
-        f.net_cents = child_text(root, "TaxExclusiveAmount").and_then(parse_xml_cents);
-        f.vat_cents = child_text(root, "TaxAmount").and_then(parse_xml_cents);
+        let totals = single_child(root, "LegalMonetaryTotal");
+        let mut amount =
+            |names: &[&str]| settlement_amount(root, totals, names, &mut f.ambiguous_balance);
+        let payable = amount(&["PayableAmount"]);
+        f.prepaid_cents = amount(&["PrepaidAmount", "TotalPrepaidAmount"]);
+        f.payable_rounding_cents = amount(&["PayableRoundingAmount", "RoundingAmount"]);
+        f.net_cents = amount(&["TaxExclusiveAmount"]);
+        // Only the document TaxTotal is authoritative, never a line or VAT subtotal.
+        f.vat_cents = single_child(root, "TaxTotal")
+            .and_then(|n| single_child(n, "TaxAmount"))
+            .and_then(|n| n.text())
+            .and_then(parse_xml_cents);
         let prepaid = f.prepaid_cents.unwrap_or(0);
         let rounding = f.payable_rounding_cents.unwrap_or(0);
-        f.gross_cents = child_text(root, "TaxInclusiveAmount")
-            .and_then(parse_xml_cents)
+        f.gross_cents = amount(&["TaxInclusiveAmount"])
             .or_else(|| {
                 f.net_cents
                     .zip(f.vat_cents)
@@ -595,21 +703,19 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        let gross = child_text(root, "GrandTotalAmount").and_then(parse_xml_cents);
-        f.prepaid_cents = child_text(root, "TotalPrepaidAmount")
-            .or_else(|| child_text(root, "PrepaidAmount"))
-            .and_then(parse_xml_cents);
-        f.due_payable_cents = child_text(root, "DuePayableAmount").and_then(parse_xml_cents);
-        f.payable_rounding_cents = child_text(root, "RoundingAmount")
-            .or_else(|| child_text(root, "PayableRoundingAmount"))
-            .and_then(parse_xml_cents);
+        let totals = single_child(root, "SupplyChainTradeTransaction")
+            .and_then(|n| single_child(n, "ApplicableHeaderTradeSettlement"))
+            .and_then(|n| single_child(n, "SpecifiedTradeSettlementHeaderMonetarySummation"));
+        let mut amount =
+            |names: &[&str]| settlement_amount(root, totals, names, &mut f.ambiguous_balance);
+        f.prepaid_cents = amount(&["TotalPrepaidAmount", "PrepaidAmount"]);
+        f.due_payable_cents = amount(&["DuePayableAmount"]);
+        f.payable_rounding_cents = amount(&["RoundingAmount", "PayableRoundingAmount"]);
         // Validate net + VAT against the declared grand total, not the balance
         // remaining after prepayment.
-        f.gross_cents = gross;
-        f.net_cents = child_text(root, "TaxBasisTotalAmount")
-            .or_else(|| child_text(root, "NetTotalAmount"))
-            .and_then(parse_xml_cents);
-        f.vat_cents = child_text(root, "TaxTotalAmount").and_then(parse_xml_cents);
+        f.gross_cents = amount(&["GrandTotalAmount"]);
+        f.net_cents = amount(&["TaxBasisTotalAmount", "NetTotalAmount"]);
+        f.vat_cents = amount(&["TaxTotalAmount"]);
         f.iban = child_text(root, "IBANID")
             .or_else(|| {
                 root.descendants()
@@ -628,6 +734,16 @@ fn from_xml(text: &str) -> InvoiceFields {
             })
             .map(str::to_owned);
     }
+    // Both supported e-invoice profiles declare a payable balance explicitly.
+    // A missing balance cannot establish that the full gross amount is owed.
+    f.ambiguous_balance |= f.due_payable_cents.is_none()
+        || root.descendants().any(|n| {
+            n.has_tag_name(if is_ubl {
+                "DuePayableAmount"
+            } else {
+                "PayableAmount"
+            })
+        });
     let amounts: Vec<_> = root
         .descendants()
         .filter(|n| {
@@ -1185,6 +1301,25 @@ fn parse_cents(raw: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    const CII: &str = "<CrossIndustryInvoice>
+        <ExchangedDocument><ID>123</ID><TypeCode>380</TypeCode></ExchangedDocument>
+        <SupplyChainTradeTransaction>
+            <ApplicableHeaderTradeAgreement>
+                <SellerTradeParty><Name>Example Parts</Name></SellerTradeParty>
+                <BuyerTradeParty><Name>FoerdeRacer</Name></BuyerTradeParty>
+            </ApplicableHeaderTradeAgreement>
+            <ApplicableHeaderTradeSettlement>
+                <InvoiceCurrencyCode>EUR</InvoiceCurrencyCode>
+                <SpecifiedTradeSettlementHeaderMonetarySummation>
+                    <TaxBasisTotalAmount>100.00</TaxBasisTotalAmount>
+                    <TaxTotalAmount>19.00</TaxTotalAmount>
+                    <GrandTotalAmount>119.00</GrandTotalAmount>
+                    <DuePayableAmount>119.00</DuePayableAmount>
+                </SpecifiedTradeSettlementHeaderMonetarySummation>
+            </ApplicableHeaderTradeSettlement>
+        </SupplyChainTradeTransaction>
+    </CrossIndustryInvoice>";
+
     fn sample_pdf(settlement: &str, embedded: Option<(&str, &str)>) -> Vec<u8> {
         use lopdf::{Document, Object, Stream, dictionary};
         let mut doc = Document::with_version("1.7");
@@ -1271,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn image_only_second_page_prevents_posting_the_first_page_balance() {
+    fn scanned_second_page_with_or_without_letterhead_blocks_posting() {
         use super::super::decision::{History, assess, normalize_key};
         use lopdf::{Document, Stream, dictionary};
         let mut history = History::default();
@@ -1295,13 +1430,16 @@ mod tests {
             },
             vec![255, 0, 0, 255],
         ));
+        let font = doc.add_object(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        );
         let contents = doc.add_object(Stream::new(
             dictionary! {},
             b"q 500 0 0 700 40 40 cm /Scan Do Q".to_vec(),
         ));
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => contents,
-            "Resources" => dictionary! { "XObject" => dictionary! { "Scan" => image } },
+            "Resources" => dictionary! { "XObject" => dictionary! { "Scan" => image }, "Font" => dictionary! { "F1" => font } },
             "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
         });
         let tree = doc.get_object_mut(pages).unwrap().as_dict_mut().unwrap();
@@ -1317,6 +1455,22 @@ mod tests {
         assert!(fields.incomplete_text || fields.scanned);
         assert_eq!(fields.payable_cents(), None);
         assert!(!assess(&fields, &history).auto_add);
+        for (transform, blocked) in [("500 0 0 700 40 40", true), ("60 0 0 25 40 40", false)] {
+            let mut with_header = doc.clone();
+            let content = format!(
+                "BT /F1 12 Tf 40 780 Td (Example Parts GmbH) Tj ET q {transform} cm /Scan Do Q"
+            );
+            with_header.objects.insert(
+                contents,
+                Stream::new(dictionary! {}, content.into_bytes()).into(),
+            );
+            let mut pdf = Vec::new();
+            with_header.save_to(&mut pdf).unwrap();
+            let (fields, text) = parse_attachment("invoice.pdf", "", &pdf, "", "");
+            assert!(text.contains("Example Parts GmbH"), "{text}");
+            assert_eq!(fields.incomplete_text, blocked);
+            assert_eq!(assess(&fields, &history).auto_add, !blocked);
+        }
     }
 
     #[test]
@@ -1325,15 +1479,7 @@ mod tests {
         use lopdf::{Document, Object, Stream, dictionary};
         let mut history = History::default();
         history.vendors.insert(normalize_key("Example Parts"));
-        let invoice = "<CrossIndustryInvoice>
-            <ExchangedDocument><ID>123</ID><TypeCode>380</TypeCode></ExchangedDocument>
-            <SellerTradeParty><Name>Example Parts</Name></SellerTradeParty>
-            <BuyerTradeParty><Name>FoerdeRacer</Name></BuyerTradeParty>
-            <InvoiceCurrencyCode>EUR</InvoiceCurrencyCode>
-            <TaxBasisTotalAmount>100.00</TaxBasisTotalAmount>
-            <TaxTotalAmount>19.00</TaxTotalAmount>
-            <GrandTotalAmount>119.00</GrandTotalAmount>
-        </CrossIndustryInvoice>";
+        let invoice = CII;
         let bytes = sample_pdf("Balance due: 119.00 EUR", Some(("direct", invoice)));
         let first = parse_attachment("invoice.pdf", "", &bytes, "", "").0;
         assert!(assess(&first, &history).auto_add);
@@ -1485,9 +1631,9 @@ mod tests {
           <cac:AccountingSupplierParty xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
             <cac:Party><cac:PartyLegalEntity><cbc:RegistrationName xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">Example Parts GmbH</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party>
           </cac:AccountingSupplierParty>
+          <TaxTotal><TaxAmount currencyID="EUR">38.00</TaxAmount></TaxTotal>
           <cac:LegalMonetaryTotal xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
             <cbc:TaxExclusiveAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">200.00</cbc:TaxExclusiveAmount>
-            <cbc:TaxAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">38.00</cbc:TaxAmount>
             <cbc:PayableAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">238.00</cbc:PayableAmount>
           </cac:LegalMonetaryTotal>
           <cac:PaymentMeans xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
@@ -1720,19 +1866,46 @@ mod tests {
     }
 
     #[test]
+    fn settlement_must_be_unique_and_in_the_document_header() {
+        use super::super::decision::{History, assess, normalize_key};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        let ubl = "<Invoice><ID>123</ID><InvoiceTypeCode>380</InvoiceTypeCode>
+            <DocumentCurrencyCode>EUR</DocumentCurrencyCode>
+            <AccountingSupplierParty><RegistrationName>Example Parts</RegistrationName></AccountingSupplierParty>
+            <AccountingCustomerParty><RegistrationName>FoerdeRacer</RegistrationName></AccountingCustomerParty>
+            <TaxTotal><TaxAmount>19.00</TaxAmount></TaxTotal>
+            <LegalMonetaryTotal><TaxExclusiveAmount>100.00</TaxExclusiveAmount>
+                <TaxInclusiveAmount>119.00</TaxInclusiveAmount><PayableAmount>119.00</PayableAmount>
+            </LegalMonetaryTotal></Invoice>";
+        for (xml, tag) in [(CII, "DuePayableAmount"), (ubl, "PayableAmount")] {
+            assert!(assess(&from_xml(xml), &history).auto_add);
+            let due = format!("<{tag}>119.00</{tag}>");
+            let zero = format!("<{tag}>0.00</{tag}>");
+            for replacement in [
+                format!("{due}{zero}"),
+                format!("{zero}{due}"),
+                format!("<Extension>{due}</Extension>"),
+                format!("{due}<Extension>{zero}</Extension>"),
+                format!(
+                    "{due}<PrepaidAmount>0</PrepaidAmount><TotalPrepaidAmount>119</TotalPrepaidAmount>"
+                ),
+                String::new(),
+            ] {
+                let f = from_xml(&xml.replace(&due, &replacement));
+                assert!(f.ambiguous_balance, "{replacement}");
+                assert_eq!(f.payable_cents(), None);
+                assert!(!assess(&f, &history).auto_add);
+            }
+        }
+    }
+
+    #[test]
     fn structured_types_and_signed_totals_gate_posting_for_known_suppliers() {
         use super::super::decision::{History, assess, normalize_key};
         let mut history = History::default();
         history.vendors.insert(normalize_key("Example Parts"));
-        let xml = "<CrossIndustryInvoice>
-            <ExchangedDocument><ID>123</ID><TypeCode>380</TypeCode></ExchangedDocument>
-            <SellerTradeParty><Name>Example Parts</Name></SellerTradeParty>
-            <BuyerTradeParty><Name>FoerdeRacer</Name></BuyerTradeParty>
-            <InvoiceCurrencyCode>EUR</InvoiceCurrencyCode>
-            <TaxBasisTotalAmount>100.00</TaxBasisTotalAmount>
-            <TaxTotalAmount>19.00</TaxTotalAmount>
-            <GrandTotalAmount>119.00</GrandTotalAmount>
-        </CrossIndustryInvoice>";
+        let xml = CII;
         let verify = |text: &str| {
             let (f, _) = parse_attachment(
                 "doc.xml",
@@ -1797,9 +1970,9 @@ mod tests {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">
           <cbc:ID xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">RE-UB-1</cbc:ID>
+          <TaxTotal><TaxAmount currencyID="EUR">38</TaxAmount></TaxTotal>
           <cac:LegalMonetaryTotal xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
             <cbc:TaxExclusiveAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">200</cbc:TaxExclusiveAmount>
-            <cbc:TaxAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">38</cbc:TaxAmount>
             <cbc:PayableRoundingAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">0.5</cbc:PayableRoundingAmount>
             <cbc:PrepaidAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">10</cbc:PrepaidAmount>
             <cbc:PayableAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">228.5</cbc:PayableAmount>
