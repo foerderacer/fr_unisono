@@ -36,6 +36,12 @@ fn main() {
 
     let blood_bin = env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".to_owned());
     let target_triple = env::var("TARGET").unwrap_or_default();
+    if target_os == "macos" && target_triple == "x86_64-apple-darwin" {
+        panic!(
+            "Blood 0.0.30 only supports staticlib on aarch64-apple-darwin; \
+             building the Orders core for x86_64 macOS is not supported."
+        );
+    }
     let (kind, lib_name, runtime_lib): (&str, &str, Option<&str>) = match target_os.as_str() {
         "windows" => ("cdylib", "bestell_core.dll", Some("bestell_core.dll")),
         "macos" => ("staticlib", "libbestell_core.a", None),

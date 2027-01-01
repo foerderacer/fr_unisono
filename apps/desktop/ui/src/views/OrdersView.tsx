@@ -142,26 +142,9 @@ interface OrderDraft {
   description: string;
   estimatedCost: string;
   resortId: string;
-  approvedDate: string;
-  approver: string;
   note: string;
-  orderedDate: string;
-  orderer: string;
   orderType: string;
   invoiceReceived: string;
-  paidDate: string;
-  payer: string;
-  amount: string;
-  accountId: string;
-  receivedDate: string;
-  recipient: string;
-  storageLocation: string;
-  rejectedDate: string;
-  rejectionReason: string;
-  iban: string;
-  paymentReference: string;
-  invoiceNumber: string;
-  companyName: string;
 }
 
 function emptyOrderDraft(): OrderDraft {
@@ -177,26 +160,9 @@ function emptyOrderDraft(): OrderDraft {
     description: "",
     estimatedCost: "",
     resortId: "",
-    approvedDate: "",
-    approver: "",
     note: "",
-    orderedDate: "",
-    orderer: "",
     orderType: "",
     invoiceReceived: "",
-    paidDate: "",
-    payer: "",
-    amount: "",
-    accountId: "",
-    receivedDate: "",
-    recipient: "",
-    storageLocation: "",
-    rejectedDate: "",
-    rejectionReason: "",
-    iban: "",
-    paymentReference: "",
-    invoiceNumber: "",
-    companyName: "",
   };
 }
 
@@ -217,29 +183,9 @@ function draftFromOrder(order: Order_Serialize): OrderDraft {
         ? formatCentsPlain(order.estimatedCostCents)
         : "",
     resortId: order.resortId ?? "",
-    approvedDate: order.approvedDate ?? "",
-    approver: order.approver ?? "",
     note: order.note ?? "",
-    orderedDate: order.orderedDate ?? "",
-    orderer: order.orderer ?? "",
     orderType: order.orderType ?? "",
     invoiceReceived: order.invoiceReceived ?? "",
-    paidDate: order.paidDate ?? "",
-    payer: order.payer ?? "",
-    amount:
-      typeof order.amountCents === "number"
-        ? formatCentsPlain(order.amountCents)
-        : "",
-    accountId: order.accountId ?? "",
-    receivedDate: order.receivedDate ?? "",
-    recipient: order.recipient ?? "",
-    storageLocation: order.storageLocation ?? "",
-    rejectedDate: order.rejectedDate ?? "",
-    rejectionReason: order.rejectionReason ?? "",
-    iban: order.iban ?? "",
-    paymentReference: order.paymentReference ?? "",
-    invoiceNumber: order.invoiceNumber ?? "",
-    companyName: order.companyName ?? "",
   };
 }
 
@@ -251,14 +197,18 @@ function nullableText(value: string): string | null {
 function draftToRequest(draft: OrderDraft): {
   request?: UpsertOrderRequest_Deserialize;
   error?: string;
+  fieldId?: string;
 } {
   const title = draft.title.trim();
-  if (!title) return { error: "Title is required." };
+  if (!title) return { error: "Title is required.", fieldId: "order-title" };
   let quantity: number | null = null;
   if (draft.quantity.trim()) {
     const parsed = Number(draft.quantity.trim().replace(",", "."));
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      return { error: "Quantity must be a number greater than 0." };
+      return {
+        error: "Quantity must be a number greater than 0.",
+        fieldId: "order-quantity",
+      };
     }
     quantity = parsed;
   }
@@ -266,14 +216,10 @@ function draftToRequest(draft: OrderDraft): {
   if (draft.estimatedCost.trim()) {
     estimatedCostCents = parseAmountToCents(draft.estimatedCost);
     if (estimatedCostCents === null || estimatedCostCents < 0) {
-      return { error: "Estimated cost must be a valid non-negative amount." };
-    }
-  }
-  let amountCents: number | null = null;
-  if (draft.amount.trim()) {
-    amountCents = parseAmountToCents(draft.amount);
-    if (amountCents === null) {
-      return { error: "Amount must be a valid decimal amount (e.g. 45.99)." };
+      return {
+        error: "Estimated cost must be a valid non-negative amount.",
+        fieldId: "order-estimated",
+      };
     }
   }
   const request: UpsertOrderRequest_Deserialize = {
@@ -288,26 +234,9 @@ function draftToRequest(draft: OrderDraft): {
     description: nullableText(draft.description),
     estimatedCostCents,
     resortId: nullableText(draft.resortId),
-    approvedDate: nullableText(draft.approvedDate),
-    approver: nullableText(draft.approver),
     note: nullableText(draft.note),
-    orderedDate: nullableText(draft.orderedDate),
-    orderer: nullableText(draft.orderer),
     orderType: nullableText(draft.orderType),
     invoiceReceived: nullableText(draft.invoiceReceived),
-    paidDate: nullableText(draft.paidDate),
-    payer: nullableText(draft.payer),
-    amountCents,
-    accountId: nullableText(draft.accountId),
-    receivedDate: nullableText(draft.receivedDate),
-    recipient: nullableText(draft.recipient),
-    storageLocation: nullableText(draft.storageLocation),
-    rejectedDate: nullableText(draft.rejectedDate),
-    rejectionReason: nullableText(draft.rejectionReason),
-    iban: nullableText(draft.iban),
-    paymentReference: nullableText(draft.paymentReference),
-    invoiceNumber: nullableText(draft.invoiceNumber),
-    companyName: nullableText(draft.companyName),
   };
   return { request };
 }
@@ -578,8 +507,12 @@ export function OrdersView({
     const nextOrder = filteredOrders[nextIndex];
     if (!nextOrder) return;
     selectOrder(nextOrder);
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(nextOrder.id)
+        : nextOrder.id;
     const row = event.currentTarget.querySelector<HTMLElement>(
-      `[data-order-id="${nextOrder.id}"]`,
+      `[data-order-id="${escaped}"]`,
     );
     row?.focus();
   }
@@ -587,11 +520,15 @@ export function OrdersView({
   async function handleSaveOrder() {
     if (!orderDraft) return;
     setOrderFormError(null);
-    const { request, error: validationError } = draftToRequest(orderDraft);
+    const {
+      request,
+      error: validationError,
+      fieldId,
+    } = draftToRequest(orderDraft);
     if (!request) {
       setOrderFormError(validationError ?? "Please check the order fields.");
       window.requestAnimationFrame(() => {
-        document.getElementById("order-title")?.focus();
+        document.getElementById(fieldId ?? "order-title")?.focus();
       });
       return;
     }
@@ -745,6 +682,7 @@ export function OrdersView({
       });
       return;
     }
+    setMutating(true);
     try {
       await upsertResort({ id: resortDraft.id, name, budgetCents });
       const wasEditing = resortDraft.id !== null;
@@ -753,11 +691,14 @@ export function OrdersView({
       flashNotice(wasEditing ? "Budget area updated." : "Budget area added.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleDeleteResort(resortId: string) {
     setCatalogError(null);
+    setMutating(true);
     try {
       await deleteResort(resortId);
       if (resortFilter === resortId) setResortFilter("all");
@@ -766,6 +707,8 @@ export function OrdersView({
       flashNotice("Budget area deleted.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
     }
   }
 
@@ -795,6 +738,7 @@ export function OrdersView({
       });
       return;
     }
+    setMutating(true);
     try {
       await upsertAccount({ id: accountDraft.id, name, balanceCents });
       const wasEditing = accountDraft.id !== null;
@@ -803,11 +747,14 @@ export function OrdersView({
       flashNotice(wasEditing ? "Account updated." : "Account added.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleDeleteAccount(accountId: string) {
     setCatalogError(null);
+    setMutating(true);
     try {
       await deleteAccount(accountId);
       setArmedCatalogDelete(null);
@@ -815,6 +762,8 @@ export function OrdersView({
       flashNotice("Account deleted.");
     } catch (err) {
       setCatalogError(toUserFacingError(err));
+    } finally {
+      setMutating(false);
     }
   }
 
@@ -842,6 +791,7 @@ export function OrdersView({
         return;
       }
     }
+    setMutating(true);
     try {
       await upsertStandardOrder({
         id: null,
@@ -866,11 +816,14 @@ export function OrdersView({
       flashNotice("Template saved.");
     } catch (err) {
       setTemplateError(toUserFacingError(err).message);
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleDeleteTemplate(id: string) {
     setTemplateError(null);
+    setMutating(true);
     try {
       await deleteStandardOrder(id);
       setArmedCatalogDelete(null);
@@ -878,6 +831,8 @@ export function OrdersView({
       flashNotice("Template deleted.");
     } catch (err) {
       setTemplateError(toUserFacingError(err).message);
+    } finally {
+      setMutating(false);
     }
   }
 
@@ -1355,29 +1310,44 @@ export function OrdersView({
           </div>
         )}
 
-        {selectedOrder.link && (
-          <div className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-left text-xs">
-            <span className="flex min-w-0 items-center gap-2">
-              <ExternalLink
-                className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
-                strokeWidth={1.5}
-              />
-              <span className="mono-num truncate text-[11px] text-[var(--text-primary)]">
-                {selectedOrder.link}
+        {selectedOrder.link && (() => {
+          const openable = /^https?:\/\//i.test(selectedOrder.link);
+          return (
+            <div
+              className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left text-xs ${
+                openable
+                  ? "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                  : "border-[var(--border-hairline)] bg-transparent"
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <ExternalLink
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    openable ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+                  }`}
+                  strokeWidth={1.5}
+                />
+                <span className="mono-num truncate text-[11px] text-[var(--text-primary)]">
+                  {selectedOrder.link}
+                </span>
               </span>
-            </span>
-            {/^https?:\/\//i.test(selectedOrder.link) && (
-              <button
-                type="button"
-                aria-label="Open link in browser"
-                onClick={() => void openExternalUrl(selectedOrder.link!)}
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)] hover:bg-[var(--bg-hover)]"
-              >
-                Open
-              </button>
-            )}
-          </div>
-        )}
+              {openable ? (
+                <button
+                  type="button"
+                  aria-label="Open link in browser"
+                  onClick={() => void openExternalUrl(selectedOrder.link!)}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)] hover:bg-[var(--bg-hover)]"
+                >
+                  Open
+                </button>
+              ) : (
+                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                  Not a web link
+                </span>
+              )}
+            </div>
+          );
+        })()}
       </div>
       <div className="mono-num flex h-8 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 text-[11px] text-[var(--text-muted)]">
         <span className="truncate">
@@ -1438,7 +1408,7 @@ export function OrdersView({
                   budget > 0
                     ? Math.min(100, Math.max(0, (estimated / budget) * 100))
                     : 0;
-                const overBudget = remaining < 0 || estimatedLeft < 0;
+                const actualOverBudget = remaining < 0;
                 return (
                   <div
                     key={resort.id}
@@ -1464,7 +1434,7 @@ export function OrdersView({
                         <span
                           aria-hidden="true"
                           className={`h-1.5 w-3 rounded-full ${
-                            overBudget
+                            actualOverBudget
                               ? "bg-[var(--status-danger)]"
                               : "bg-[var(--accent)]"
                           }`}
@@ -1478,6 +1448,7 @@ export function OrdersView({
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={Math.round(spentPct)}
+                      aria-valuetext={`${formatCents(spent)} spent of ${formatCents(budget)} budget; ${formatCents(estimated)} estimated`}
                       className="relative mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]"
                     >
                       <div
@@ -1486,7 +1457,7 @@ export function OrdersView({
                       />
                       <div
                         className={`absolute inset-y-0 left-0 rounded-full ${
-                          overBudget
+                          actualOverBudget
                             ? "bg-[var(--status-danger)]"
                             : "bg-[var(--accent)]"
                         }`}
@@ -1510,7 +1481,7 @@ export function OrdersView({
                         <span className="block">Remaining</span>
                         <span
                           className={
-                            remaining < 0
+                            actualOverBudget
                               ? "text-[var(--status-danger-text)]"
                               : "text-[var(--text-primary)]"
                           }
@@ -1599,6 +1570,7 @@ export function OrdersView({
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={Math.round(spentPct)}
+                      aria-valuetext={`${formatCents(spent)} spent of ${formatCents(balance)} balance; ${formatCents(available)} available`}
                       className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]"
                     >
                       <div
@@ -1733,7 +1705,7 @@ export function OrdersView({
         <div
           role="group"
           aria-label="Order summary counters"
-          className="flex shrink-0 divide-x divide-[var(--border-hairline)] overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)]"
+          className="grid shrink-0 grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-px border-b border-[var(--border-hairline)] bg-[var(--border-hairline)]"
         >
           <button
             type="button"
@@ -1742,10 +1714,10 @@ export function OrdersView({
               setViewTab("orders");
               setStatusFilter("all");
             }}
-            className={`min-w-[108px] flex-1 shrink-0 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
+            className={`px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
               viewTab === "orders" && statusFilter === "all"
                 ? "bg-[var(--bg-elevated)]"
-                : ""
+                : "bg-[var(--bg-sidebar)]"
             }`}
           >
             <p className="text-[11px] font-medium text-[var(--text-muted)]">
@@ -1766,8 +1738,10 @@ export function OrdersView({
                   setViewTab("orders");
                   setStatusFilter(status);
                 }}
-                className={`min-w-[108px] flex-1 shrink-0 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
-                  active ? "bg-[var(--bg-elevated)]" : ""
+                className={`px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] ${
+                  active
+                    ? "bg-[var(--bg-elevated)]"
+                    : "bg-[var(--bg-sidebar)]"
                 }`}
               >
                 <p className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
@@ -1782,7 +1756,7 @@ export function OrdersView({
               </button>
             );
           })}
-          <div className="min-w-[124px] flex-1 shrink-0 px-3 py-1.5">
+          <div className="bg-[var(--bg-sidebar)] px-3 py-1.5">
             <p className="text-[11px] font-medium text-[var(--text-muted)]">
               Estimated total
             </p>
@@ -1818,7 +1792,11 @@ export function OrdersView({
             Budgets
           </button>
           {loading && (
-            <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+            <span
+              role="status"
+              aria-live="polite"
+              className="ml-2 text-[11px] text-[var(--text-muted)]"
+            >
               Loading…
             </span>
           )}
@@ -2278,7 +2256,10 @@ export function OrdersView({
                 </Field>
                 {transitionState.action === "reject" && (
                   <div className="sm:col-span-2">
-                    <Field id="transition-reason" label="Rejection reason">
+                    <Field
+                      id="transition-reason"
+                      label="Rejection reason (required)"
+                    >
                       <textarea
                         id="transition-reason"
                         rows={2}
@@ -2486,58 +2467,77 @@ export function OrdersView({
                   Budget areas
                 </h3>
                 <div className="space-y-1.5">
-                  {resorts.map((resort) => (
-                    <div
-                      key={resort.id}
-                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-xs text-[var(--text-primary)]">
-                          {resort.name}
-                        </span>
-                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                          {resortCount(resort.id)}{" "}
-                          {resortCount(resort.id) === 1 ? "order" : "orders"}
-                        </span>
-                      </span>
-                      <span className="flex items-center gap-2">
-                        <span className="mono-num text-[11px] text-[var(--text-muted)]">
-                          {formatCents(resort.budgetCents)}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Edit budget area ${resort.name}`}
-                          onClick={() =>
-                            setResortDraft({
-                              id: resort.id,
-                              name: resort.name,
-                              budget: formatCentsPlain(resort.budgetCents),
-                            })
-                          }
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <Pencil className="h-3 w-3" strokeWidth={1.5} />
-                        </button>
-                        <InlineDeleteConfirm
-                          armed={armedCatalogDelete === `resort:${resort.id}`}
-                          onArm={() =>
-                            setArmedCatalogDelete(`resort:${resort.id}`)
-                          }
-                          onCancel={() => setArmedCatalogDelete(null)}
-                          onConfirm={() => void handleDeleteResort(resort.id)}
-                          label={
-                            resortCount(resort.id) > 0
-                              ? `Delete budget area ${resort.name}; ${resortCount(resort.id)} linked orders will be unassigned`
-                              : `Delete budget area ${resort.name}`
-                          }
-                          triggerIcon={
-                            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                          }
-                          compact
-                        />
-                      </span>
-                    </div>
-                  ))}
+                  {resorts.map((resort) => {
+                    const armed =
+                      armedCatalogDelete === `resort:${resort.id}`;
+                    const linked = resortCount(resort.id);
+                    return (
+                      <div
+                        key={resort.id}
+                        className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-xs text-[var(--text-primary)]">
+                              {resort.name}
+                            </span>
+                            <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                              {linked} {linked === 1 ? "order" : "orders"}
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-2">
+                            <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                              {formatCents(resort.budgetCents)}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Edit budget area ${resort.name}`}
+                              disabled={mutating}
+                              onClick={() =>
+                                setResortDraft({
+                                  id: resort.id,
+                                  name: resort.name,
+                                  budget: formatCentsPlain(resort.budgetCents),
+                                })
+                              }
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                            >
+                              <Pencil className="h-3 w-3" strokeWidth={1.5} />
+                            </button>
+                            <InlineDeleteConfirm
+                              armed={armed}
+                              onArm={() =>
+                                setArmedCatalogDelete(`resort:${resort.id}`)
+                              }
+                              onCancel={() => setArmedCatalogDelete(null)}
+                              onConfirm={() =>
+                                void handleDeleteResort(resort.id)
+                              }
+                              label={
+                                linked > 0
+                                  ? `Delete budget area ${resort.name}; ${linked} linked orders will be unassigned`
+                                  : `Delete budget area ${resort.name}`
+                              }
+                              triggerIcon={
+                                <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                              }
+                              disabled={mutating}
+                              compact
+                            />
+                          </span>
+                        </div>
+                        {armed && linked > 0 && (
+                          <p
+                            role="note"
+                            className="mt-1 text-[10px] text-[var(--status-danger-text)]"
+                          >
+                            {linked} linked {linked === 1 ? "order" : "orders"}{" "}
+                            will lose this assignment.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
                 <form
                   onSubmit={(event) => {
@@ -2569,7 +2569,8 @@ export function OrdersView({
                   />
                   <button
                     type="submit"
-                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                    disabled={mutating}
+                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                   >
                     {resortDraft.id ? "Update" : "Add budget area"}
                   </button>
@@ -2592,60 +2593,77 @@ export function OrdersView({
                   Accounts
                 </h3>
                 <div className="space-y-1.5">
-                  {accounts.map((account) => (
-                    <div
-                      key={account.id}
-                      className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-xs text-[var(--text-primary)]">
-                          {account.name}
-                        </span>
-                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                          {accountOrderCount(account.id)}{" "}
-                          {accountOrderCount(account.id) === 1
-                            ? "order"
-                            : "orders"}
-                        </span>
-                      </span>
-                      <span className="flex items-center gap-2">
-                        <span className="mono-num text-[11px] text-[var(--text-muted)]">
-                          {formatCents(account.balanceCents)}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Edit account ${account.name}`}
-                          onClick={() =>
-                            setAccountDraft({
-                              id: account.id,
-                              name: account.name,
-                              balance: formatCentsPlain(account.balanceCents),
-                            })
-                          }
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <Pencil className="h-3 w-3" strokeWidth={1.5} />
-                        </button>
-                        <InlineDeleteConfirm
-                          armed={armedCatalogDelete === `account:${account.id}`}
-                          onArm={() =>
-                            setArmedCatalogDelete(`account:${account.id}`)
-                          }
-                          onCancel={() => setArmedCatalogDelete(null)}
-                          onConfirm={() => void handleDeleteAccount(account.id)}
-                          label={
-                            accountOrderCount(account.id) > 0
-                              ? `Delete account ${account.name}; ${accountOrderCount(account.id)} linked orders will be unassigned`
-                              : `Delete account ${account.name}`
-                          }
-                          triggerIcon={
-                            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                          }
-                          compact
-                        />
-                      </span>
-                    </div>
-                  ))}
+                  {accounts.map((account) => {
+                    const armed =
+                      armedCatalogDelete === `account:${account.id}`;
+                    const linked = accountOrderCount(account.id);
+                    return (
+                      <div
+                        key={account.id}
+                        className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-xs text-[var(--text-primary)]">
+                              {account.name}
+                            </span>
+                            <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                              {linked} {linked === 1 ? "order" : "orders"}
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-2">
+                            <span className="mono-num text-[11px] text-[var(--text-muted)]">
+                              {formatCents(account.balanceCents)}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Edit account ${account.name}`}
+                              disabled={mutating}
+                              onClick={() =>
+                                setAccountDraft({
+                                  id: account.id,
+                                  name: account.name,
+                                  balance: formatCentsPlain(account.balanceCents),
+                                })
+                              }
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                            >
+                              <Pencil className="h-3 w-3" strokeWidth={1.5} />
+                            </button>
+                            <InlineDeleteConfirm
+                              armed={armed}
+                              onArm={() =>
+                                setArmedCatalogDelete(`account:${account.id}`)
+                              }
+                              onCancel={() => setArmedCatalogDelete(null)}
+                              onConfirm={() =>
+                                void handleDeleteAccount(account.id)
+                              }
+                              label={
+                                linked > 0
+                                  ? `Delete account ${account.name}; ${linked} linked orders will be unassigned`
+                                  : `Delete account ${account.name}`
+                              }
+                              triggerIcon={
+                                <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                              }
+                              disabled={mutating}
+                              compact
+                            />
+                          </span>
+                        </div>
+                        {armed && linked > 0 && (
+                          <p
+                            role="note"
+                            className="mt-1 text-[10px] text-[var(--status-danger-text)]"
+                          >
+                            {linked} linked {linked === 1 ? "order" : "orders"}{" "}
+                            will lose this assignment.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
                 <form
                   onSubmit={(event) => {
@@ -2683,7 +2701,8 @@ export function OrdersView({
                   />
                   <button
                     type="submit"
-                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                    disabled={mutating}
+                    className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                   >
                     {accountDraft.id ? "Update" : "Add account"}
                   </button>
@@ -2765,12 +2784,18 @@ export function OrdersView({
                           ? ` · ${resortName(template.resortId)}`
                           : ""}
                       </p>
+                      {template.description && (
+                        <p className="mt-0.5 truncate text-[10px] text-[var(--text-secondary)]">
+                          {template.description}
+                        </p>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
+                        disabled={mutating}
                         onClick={() => orderFromTemplate(template)}
-                        className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                        className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                       >
                         Use template
                       </button>
@@ -2785,6 +2810,7 @@ export function OrdersView({
                         triggerIcon={
                           <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                         }
+                        disabled={mutating}
                         compact
                       />
                     </div>
@@ -2887,10 +2913,24 @@ export function OrdersView({
                     className={inputClass}
                     placeholder="Link"
                   />
+                  <textarea
+                    aria-label="Template description"
+                    value={templateDraft.description}
+                    onChange={(event) =>
+                      setTemplateDraft({
+                        ...templateDraft,
+                        description: event.target.value,
+                      })
+                    }
+                    rows={2}
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none sm:col-span-2"
+                    placeholder="Description"
+                  />
                 </div>
                 <button
                   type="submit"
-                  className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                  disabled={mutating}
+                  className="h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                 >
                   Save template
                 </button>

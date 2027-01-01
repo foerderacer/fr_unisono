@@ -38,7 +38,8 @@ pub fn summarize(orders: [Order], resorts: [ResortInput], accounts: [AccountInpu
     let total_actual = 0i64
     for order in orders {
         counts.total += 1
-        match order_status(order) {
+        let status = order_status(order)
+        match status {
             OrderStatus.Open => { counts.open += 1 },
             OrderStatus.Approved => { counts.approved += 1 },
             OrderStatus.Rejected => { counts.rejected += 1 },
@@ -46,8 +47,11 @@ pub fn summarize(orders: [Order], resorts: [ResortInput], accounts: [AccountInpu
             OrderStatus.Paid => { counts.paid += 1 },
             OrderStatus.Received => { counts.received += 1 },
         }
-        if order.estimated_cost_cents is .Some(cents) { total_estimated += cents }
-        if order.amount_cents is .Some(cents) { total_actual += cents }
+        // Rejected requests never consume a budget area or account.
+        if status != OrderStatus.Rejected {
+            if order.estimated_cost_cents is .Some(cents) { total_estimated += cents }
+            if order.amount_cents is .Some(cents) { total_actual += cents }
+        }
     }
 
     let resort_summaries: Vec<ResortSummary> = []
@@ -55,7 +59,7 @@ pub fn summarize(orders: [Order], resorts: [ResortInput], accounts: [AccountInpu
         let spent = 0i64
         let projected = 0i64
         for order in orders {
-            if order.resort_id is .Some(order_resort) && order_resort == resort.id {
+            if order_status(order) != OrderStatus.Rejected && order.resort_id is .Some(order_resort) && order_resort == resort.id {
                 if order.amount_cents is .Some(cents) { spent += cents }
                 if order.estimated_cost_cents is .Some(cents) { projected += cents }
             }
@@ -75,7 +79,7 @@ pub fn summarize(orders: [Order], resorts: [ResortInput], accounts: [AccountInpu
     for account in accounts {
         let spent = 0i64
         for order in orders {
-            if order.account_id is .Some(order_account) && order_account == account.id {
+            if order_status(order) != OrderStatus.Rejected && order.account_id is .Some(order_account) && order_account == account.id {
                 if order.amount_cents is .Some(cents) { spent += cents }
             }
         }

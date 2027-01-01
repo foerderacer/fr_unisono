@@ -6,17 +6,19 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use fr_core::{FrError, Result};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::blood_ffi::{self, WireStandardOrder};
 use crate::types::{
-    Account, Order, OrderStatus, OrdersSummary, Resort, StandardOrder, TransitionOrderRequest,
-    UpsertAccountRequest, UpsertOrderRequest, UpsertResortRequest, UpsertStandardOrderRequest,
+    Account, Order, OrderAction, OrderStatus, OrdersSummary, Resort, StandardOrder,
+    TransitionOrderRequest, UpsertAccountRequest, UpsertOrderRequest, UpsertResortRequest,
+    UpsertStandardOrderRequest,
 };
 
 const MAX_ABS_CENTS: i64 = 1_000_000_000_000;
 const MAX_NAME_LEN: usize = 200;
+const SCHEMA_VERSION: i64 = 1;
 
 const ORDER_COLUMNS: &str = "o.id, o.status, o.number, o.legacy_number, o.created_date, o.creator, \
     o.title, o.quantity, o.link, o.description, o.estimated_cost_cents, o.resort_id, r.name, \
@@ -150,31 +152,104 @@ fn draft_from_request(
         description: req.description.clone(),
         estimated_cost_cents: req.estimated_cost_cents,
         resort_id: req.resort_id.clone(),
-        resort_name: None,
-        approved_date: req.approved_date.clone(),
-        approver: req.approver.clone(),
+        resort_name: existing.and_then(|order| order.resort_name.clone()),
+        approved_date: existing.and_then(|order| order.approved_date.clone()),
+        approver: existing.and_then(|order| order.approver.clone()),
         note: req.note.clone(),
-        ordered_date: req.ordered_date.clone(),
-        orderer: req.orderer.clone(),
+        ordered_date: existing.and_then(|order| order.ordered_date.clone()),
+        orderer: existing.and_then(|order| order.orderer.clone()),
         order_type: req.order_type.clone(),
         invoice_received: req.invoice_received.clone(),
-        paid_date: req.paid_date.clone(),
-        payer: req.payer.clone(),
-        amount_cents: req.amount_cents,
-        account_id: req.account_id.clone(),
-        account_name: None,
-        received_date: req.received_date.clone(),
-        recipient: req.recipient.clone(),
-        storage_location: req.storage_location.clone(),
-        rejected_date: req.rejected_date.clone(),
-        rejection_reason: req.rejection_reason.clone(),
-        iban: req.iban.clone(),
-        payment_reference: req.payment_reference.clone(),
-        invoice_number: req.invoice_number.clone(),
-        company_name: req.company_name.clone(),
+        paid_date: existing.and_then(|order| order.paid_date.clone()),
+        payer: existing.and_then(|order| order.payer.clone()),
+        amount_cents: existing.and_then(|order| order.amount_cents),
+        account_id: existing.and_then(|order| order.account_id.clone()),
+        account_name: existing.and_then(|order| order.account_name.clone()),
+        received_date: existing.and_then(|order| order.received_date.clone()),
+        recipient: existing.and_then(|order| order.recipient.clone()),
+        storage_location: existing.and_then(|order| order.storage_location.clone()),
+        rejected_date: existing.and_then(|order| order.rejected_date.clone()),
+        rejection_reason: existing.and_then(|order| order.rejection_reason.clone()),
+        iban: existing.and_then(|order| order.iban.clone()),
+        payment_reference: existing.and_then(|order| order.payment_reference.clone()),
+        invoice_number: existing.and_then(|order| order.invoice_number.clone()),
+        company_name: existing.and_then(|order| order.company_name.clone()),
         created_at: existing.map_or(now, |order| order.created_at),
         updated_at: now,
     }
+}
+
+fn get_order_on(conn: &Connection, account_scope: &str, id: &str) -> Result<Order> {
+    let sql =
+        format!("SELECT {ORDER_COLUMNS} {ORDER_FROM} WHERE o.account_scope = ?1 AND o.id = ?2");
+    conn.query_row(&sql, params![account_scope, id], row_to_order)
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| FrError::NotFound(format!("order '{id}'")))
+}
+
+fn order_numbers_on(conn: &Connection, account_scope: &str) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT number FROM orders WHERE account_scope = ?1 AND number IS NOT NULL")
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![account_scope], |row| row.get::<_, String>(0))
+        .map_err(sqlite_err)?;
+    let mut numbers = Vec::new();
+    for row in rows {
+        numbers.push(row.map_err(sqlite_err)?);
+    }
+    Ok(numbers)
+}
+
+fn ensure_resort_in_scope(
+    conn: &Connection,
+    account_scope: &str,
+    resort_id: Option<&str>,
+) -> Result<()> {
+    let Some(id) = resort_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM resorts WHERE id = ?1 AND account_scope = ?2",
+            params![id, account_scope],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .is_some();
+    if !exists {
+        return Err(FrError::InvalidInput(
+            "Selected budget area was not found.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_account_in_scope(
+    conn: &Connection,
+    account_scope: &str,
+    account_id: Option<&str>,
+) -> Result<()> {
+    let Some(id) = account_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM accounts WHERE id = ?1 AND account_scope = ?2",
+            params![id, account_scope],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .is_some();
+    if !exists {
+        return Err(FrError::InvalidInput(
+            "Selected account was not found.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Account-scoped SQLite store for orders, resorts, accounts and standard-order templates.
@@ -204,6 +279,14 @@ impl OrdersStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&path).map_err(sqlite_err)?;
+        let existing_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        if existing_version > SCHEMA_VERSION {
+            return Err(FrError::InvalidConfig(format!(
+                "orders database schema version {existing_version} is newer than this app supports ({SCHEMA_VERSION})"
+            )));
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -285,6 +368,8 @@ impl OrdersStore {
             ",
         )
         .map_err(sqlite_err)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(sqlite_err)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -314,30 +399,7 @@ impl OrdersStore {
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sql =
-            format!("SELECT {ORDER_COLUMNS} {ORDER_FROM} WHERE o.account_scope = ?1 AND o.id = ?2");
-        conn.query_row(&sql, params![account_scope, id], row_to_order)
-            .optional()
-            .map_err(sqlite_err)?
-            .ok_or_else(|| FrError::NotFound(format!("order '{id}'")))
-    }
-
-    fn order_numbers(&self, account_scope: &str) -> Result<Vec<String>> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut stmt = conn
-            .prepare("SELECT number FROM orders WHERE account_scope = ?1 AND number IS NOT NULL")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![account_scope], |row| row.get::<_, String>(0))
-            .map_err(sqlite_err)?;
-        let mut numbers = Vec::new();
-        for row in rows {
-            numbers.push(row.map_err(sqlite_err)?);
-        }
-        Ok(numbers)
+        get_order_on(&conn, account_scope, id)
     }
 
     pub fn upsert_order(&self, account_scope: &str, req: UpsertOrderRequest) -> Result<Order> {
@@ -348,17 +410,25 @@ impl OrdersStore {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned);
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
         let existing = match requested_id.as_deref() {
-            Some(id) => Some(self.get_order(account_scope, id)?),
+            Some(id) => Some(get_order_on(&tx, account_scope, id)?),
             None => None,
         };
         let id = existing
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |order| order.id.clone());
         let draft = draft_from_request(id.clone(), &req, existing.as_ref(), now);
+        ensure_resort_in_scope(&tx, account_scope, draft.resort_id.as_deref())?;
         let mut normalized = blood_ffi::validate_order(&draft)?;
         if normalized.number.is_none() {
-            let numbers = self.order_numbers(account_scope)?;
+            let numbers = order_numbers_on(&tx, account_scope)?;
             normalized.number = Some(blood_ffi::next_number(&numbers)?);
         }
         let order = normalized.into_order(
@@ -367,12 +437,8 @@ impl OrdersStore {
             now,
         );
 
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(previous) = existing.as_ref() {
-            let affected = conn
+            let affected = tx
                 .execute(
                     "UPDATE orders SET
                         status = ?1, number = ?2, legacy_number = ?3, created_date = ?4,
@@ -384,7 +450,7 @@ impl OrdersStore {
                         recipient = ?24, storage_location = ?25, rejected_date = ?26,
                         rejection_reason = ?27, iban = ?28, payment_reference = ?29,
                         invoice_number = ?30, company_name = ?31, updated_at = ?32
-                     WHERE id = ?33 AND account_scope = ?34",
+                     WHERE id = ?33 AND account_scope = ?34 AND updated_at = ?35",
                     params![
                         order.status.as_db(),
                         order.number,
@@ -420,6 +486,7 @@ impl OrdersStore {
                         now.to_rfc3339(),
                         previous.id,
                         account_scope,
+                        previous.updated_at.to_rfc3339(),
                     ],
                 )
                 .map_err(sqlite_err)?;
@@ -427,7 +494,7 @@ impl OrdersStore {
                 return Err(FrError::NotFound(format!("order '{}'", previous.id)));
             }
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO orders (
                     id, account_scope, status, number, legacy_number, created_date, creator,
                     title, quantity, link, description, estimated_cost_cents, resort_id,
@@ -480,6 +547,7 @@ impl OrdersStore {
             )
             .map_err(sqlite_err)?;
         }
+        tx.commit().map_err(sqlite_err)?;
         drop(conn);
         self.get_order(account_scope, &id)
     }
@@ -490,15 +558,21 @@ impl OrdersStore {
         id: &str,
         request: TransitionOrderRequest,
     ) -> Result<Order> {
-        let existing = self.get_order(account_scope, id)?;
-        let normalized = blood_ffi::transition(&existing, &request)?;
         let now = Utc::now();
-        let updated = normalized.into_order(existing.id.clone(), existing.created_at, now);
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let affected = conn
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        let existing = get_order_on(&tx, account_scope, id)?;
+        if request.action == OrderAction::MarkPaid {
+            ensure_account_in_scope(&tx, account_scope, request.account_id.as_deref())?;
+        }
+        let normalized = blood_ffi::transition(&existing, &request)?;
+        let updated = normalized.into_order(existing.id.clone(), existing.created_at, now);
+        let affected = tx
             .execute(
                 "UPDATE orders SET
                     status = ?1, approver = ?2, approved_date = ?3, rejected_date = ?4,
@@ -507,7 +581,7 @@ impl OrdersStore {
                     invoice_number = ?12, company_name = ?13, payer = ?14, paid_date = ?15,
                     account_id = ?16, recipient = ?17, received_date = ?18,
                     storage_location = ?19, updated_at = ?20
-                 WHERE id = ?21 AND account_scope = ?22",
+                 WHERE id = ?21 AND account_scope = ?22 AND updated_at = ?23",
                 params![
                     updated.status.as_db(),
                     updated.approver,
@@ -531,12 +605,14 @@ impl OrdersStore {
                     updated.updated_at.to_rfc3339(),
                     existing.id,
                     account_scope,
+                    existing.updated_at.to_rfc3339(),
                 ],
             )
             .map_err(sqlite_err)?;
         if affected == 0 {
             return Err(FrError::NotFound(format!("order '{id}'")));
         }
+        tx.commit().map_err(sqlite_err)?;
         drop(conn);
         self.get_order(account_scope, id)
     }
@@ -848,6 +924,7 @@ impl OrdersStore {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned);
+        let updating = requested_id.is_some();
         let id = match requested_id {
             Some(id) => id,
             None => Uuid::new_v4().to_string(),
@@ -877,15 +954,29 @@ impl OrdersStore {
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let exists = conn
+        ensure_resort_in_scope(&conn, account_scope, template.resort_id.as_deref())?;
+        let owner_scope: Option<String> = conn
             .query_row(
-                "SELECT 1 FROM standard_orders WHERE id = ?1 AND account_scope = ?2",
-                params![id, account_scope],
-                |_| Ok(()),
+                "SELECT account_scope FROM standard_orders WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
             )
             .optional()
-            .map_err(sqlite_err)?
-            .is_some();
+            .map_err(sqlite_err)?;
+        let exists = match owner_scope.as_deref() {
+            Some(scope) if scope == account_scope => true,
+            Some(_) => {
+                return Err(FrError::NotFound(format!(
+                    "standard order '{id}' does not belong to the active account"
+                )));
+            }
+            None => {
+                if updating {
+                    return Err(FrError::NotFound(format!("standard order '{id}'")));
+                }
+                false
+            }
+        };
         if exists {
             conn.execute(
                 "UPDATE standard_orders SET
@@ -964,17 +1055,17 @@ impl OrdersStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        OrderAction, UpsertAccountRequest, UpsertResortRequest, UpsertStandardOrderRequest,
-    };
-    use tempfile::tempdir;
+    use crate::types::{UpsertAccountRequest, UpsertResortRequest, UpsertStandardOrderRequest};
+    use std::sync::{Arc, Barrier};
+    use tempfile::{TempDir, tempdir};
 
     const ALICE: &str = "https://cloud.example|alice";
     const BOB: &str = "https://cloud.example|bob";
 
-    fn open_store() -> OrdersStore {
+    fn open_store() -> (OrdersStore, TempDir) {
         let dir = tempdir().expect("tempdir");
-        OrdersStore::open(dir.path().join("orders.sqlite")).expect("open store")
+        let store = OrdersStore::open(dir.path().join("orders.sqlite")).expect("open store");
+        (store, dir)
     }
 
     fn order_request(title: &str) -> UpsertOrderRequest {
@@ -990,26 +1081,9 @@ mod tests {
             description: None,
             estimated_cost_cents: None,
             resort_id: None,
-            approved_date: None,
-            approver: None,
             note: None,
-            ordered_date: None,
-            orderer: None,
             order_type: None,
             invoice_received: None,
-            paid_date: None,
-            payer: None,
-            amount_cents: None,
-            account_id: None,
-            received_date: None,
-            recipient: None,
-            storage_location: None,
-            rejected_date: None,
-            rejection_reason: None,
-            iban: None,
-            payment_reference: None,
-            invoice_number: None,
-            company_name: None,
         }
     }
 
@@ -1032,7 +1106,7 @@ mod tests {
 
     #[test]
     fn orders_isolate_accounts_and_assign_sequential_numbers() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let first = store
             .upsert_order(ALICE, order_request("  Filament PLA  "))
             .expect("create first");
@@ -1062,7 +1136,7 @@ mod tests {
 
     #[test]
     fn order_update_preserves_identity_and_clears_optional_fields() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let mut create = order_request("Filament PLA");
         create.note = Some("Urgent".into());
         let created = store.upsert_order(ALICE, create).expect("create");
@@ -1093,7 +1167,7 @@ mod tests {
 
     #[test]
     fn lifecycle_transitions_flow_and_guard() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let order = store
             .upsert_order(ALICE, order_request("Filament PLA"))
             .expect("create");
@@ -1124,15 +1198,25 @@ mod tests {
         assert_eq!(ordered.amount_cents, Some(4599));
         assert_eq!(ordered.company_name.as_deref(), Some("Shop GmbH"));
 
+        let konto = store
+            .upsert_account(
+                ALICE,
+                UpsertAccountRequest {
+                    id: None,
+                    name: "F&E Konto".into(),
+                    balance_cents: 100_000,
+                },
+            )
+            .expect("account");
         let mut paid_req = transition_request(OrderAction::MarkPaid);
         paid_req.actor = Some("Dee".into());
         paid_req.date = Some("2026-01-08".into());
-        paid_req.account_id = Some("konto-1".into());
+        paid_req.account_id = Some(konto.id.clone());
         let paid = store
             .transition_order(ALICE, &order.id, paid_req)
             .expect("mark paid");
         assert_eq!(paid.status, OrderStatus::Paid);
-        assert_eq!(paid.account_id.as_deref(), Some("konto-1"));
+        assert_eq!(paid.account_id.as_deref(), Some(konto.id.as_str()));
 
         let mut received_req = transition_request(OrderAction::MarkReceived);
         received_req.actor = Some("Eve".into());
@@ -1152,7 +1236,7 @@ mod tests {
 
     #[test]
     fn summary_and_csv_use_the_blood_core() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let werkstatt = store
             .upsert_resort(
                 ALICE,
@@ -1219,7 +1303,7 @@ mod tests {
 
     #[test]
     fn resort_and_account_crud_and_delete_unassign_orders() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let resort = store
             .upsert_resort(
                 ALICE,
@@ -1267,10 +1351,29 @@ mod tests {
             .expect("account");
         let mut create = order_request("With refs");
         create.resort_id = Some(resort.id.clone());
-        create.account_id = Some(account.id.clone());
         let order = store.upsert_order(ALICE, create).expect("create");
-        assert_eq!(order.resort_name.as_deref(), Some("Werkstatt 2"));
-        assert_eq!(order.account_name.as_deref(), Some("Konto"));
+        let mut approve = transition_request(OrderAction::Approve);
+        approve.actor = Some("Bo".into());
+        approve.date = Some("2026-01-06".into());
+        store
+            .transition_order(ALICE, &order.id, approve)
+            .expect("approve");
+        let mut ordered_req = transition_request(OrderAction::MarkOrdered);
+        ordered_req.actor = Some("Cam".into());
+        ordered_req.date = Some("2026-01-07".into());
+        ordered_req.amount_cents = Some(500);
+        store
+            .transition_order(ALICE, &order.id, ordered_req)
+            .expect("ordered");
+        let mut paid_req = transition_request(OrderAction::MarkPaid);
+        paid_req.actor = Some("Dee".into());
+        paid_req.date = Some("2026-01-08".into());
+        paid_req.account_id = Some(account.id.clone());
+        let paid = store
+            .transition_order(ALICE, &order.id, paid_req)
+            .expect("paid");
+        assert_eq!(paid.resort_name.as_deref(), Some("Werkstatt 2"));
+        assert_eq!(paid.account_name.as_deref(), Some("Konto"));
 
         store
             .delete_resort(ALICE, &resort.id)
@@ -1288,7 +1391,7 @@ mod tests {
 
     #[test]
     fn standard_orders_are_validated_by_blood_and_scoped() {
-        let store = open_store();
+        let (store, _dir) = open_store();
         let created = store
             .upsert_standard_order(
                 ALICE,
@@ -1352,5 +1455,160 @@ mod tests {
             .delete_standard_order(ALICE, &created.id)
             .expect("delete template");
         assert!(store.list_standard_orders(ALICE).expect("list").is_empty());
+
+        let created_other = store
+            .upsert_standard_order(
+                BOB,
+                UpsertStandardOrderRequest {
+                    id: None,
+                    title: "Template".into(),
+                    quantity: None,
+                    link: None,
+                    description: None,
+                    estimated_cost_cents: None,
+                    resort_id: None,
+                    order_type: None,
+                },
+            )
+            .expect("bob template");
+        let other_scope = UpsertStandardOrderRequest {
+            id: Some(created_other.id.clone()),
+            title: "Hijack".into(),
+            quantity: None,
+            link: None,
+            description: None,
+            estimated_cost_cents: None,
+            resort_id: None,
+            order_type: None,
+        };
+        assert!(matches!(
+            store.upsert_standard_order(ALICE, other_scope),
+            Err(FrError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn request_updates_preserve_lifecycle_fields_and_validate_scope_references() {
+        let (store, _dir) = open_store();
+        let alice_resort = store
+            .upsert_resort(
+                ALICE,
+                UpsertResortRequest {
+                    id: None,
+                    name: "Workshop".into(),
+                    budget_cents: 1000,
+                },
+            )
+            .expect("resort");
+        let bob_resort = store
+            .upsert_resort(
+                BOB,
+                UpsertResortRequest {
+                    id: None,
+                    name: "Workshop".into(),
+                    budget_cents: 1000,
+                },
+            )
+            .expect("bob resort");
+        let mut foreign = order_request("Foreign resort");
+        foreign.resort_id = Some(bob_resort.id.clone());
+        assert!(matches!(
+            store.upsert_order(ALICE, foreign),
+            Err(FrError::InvalidInput(_))
+        ));
+
+        let mut create = order_request("Keep lifecycle");
+        create.resort_id = Some(alice_resort.id.clone());
+        let order = store.upsert_order(ALICE, create).expect("create");
+        let mut approve = transition_request(OrderAction::Approve);
+        approve.actor = Some("Bo".into());
+        approve.date = Some("2026-01-06".into());
+        let approved = store
+            .transition_order(ALICE, &order.id, approve)
+            .expect("approve");
+        assert_eq!(approved.status, OrderStatus::Approved);
+
+        let mut edit = order_request("Renamed request");
+        edit.id = Some(order.id.clone());
+        edit.resort_id = Some(alice_resort.id.clone());
+        let updated = store.upsert_order(ALICE, edit).expect("edit");
+        assert_eq!(updated.title, "Renamed request");
+        assert_eq!(updated.status, OrderStatus::Approved);
+        assert_eq!(updated.approved_date.as_deref(), Some("2026-01-06"));
+        assert_eq!(updated.approver.as_deref(), Some("Bo"));
+    }
+
+    #[test]
+    fn concurrent_creates_get_unique_sequential_numbers() {
+        let (store, _dir) = open_store();
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .upsert_order(ALICE, order_request(&format!("Order {index}")))
+                        .expect("create")
+                })
+            })
+            .collect();
+        let mut numbers: Vec<u32> = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .expect("thread")
+                    .number
+                    .expect("number")
+                    .parse()
+                    .expect("numeric")
+            })
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn concurrent_transitions_allow_only_one_winner() {
+        let (store, _dir) = open_store();
+        let order = store
+            .upsert_order(ALICE, order_request("Race"))
+            .expect("create");
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|index| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                let order_id = order.id.clone();
+                std::thread::spawn(move || {
+                    let mut request = transition_request(if index == 0 {
+                        OrderAction::Approve
+                    } else {
+                        OrderAction::Reject
+                    });
+                    request.actor = Some("Bo".into());
+                    request.date = Some("2026-01-06".into());
+                    if index == 1 {
+                        request.reason = Some("No".into());
+                    }
+                    barrier.wait();
+                    store.transition_order(ALICE, &order_id, request)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let expected = if results[0].is_ok() {
+            OrderStatus::Approved
+        } else {
+            OrderStatus::Rejected
+        };
+        assert_eq!(
+            store.get_order(ALICE, &order.id).expect("reload").status,
+            expected
+        );
     }
 }

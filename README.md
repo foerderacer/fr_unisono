@@ -50,7 +50,8 @@ Cross-platform desktop workspace (**Windows** & **macOS**) built with **Rust** a
   [installer](https://github.com/anomalyco/blood) (`--version 0.0.30`) or put `blood` on `PATH`
   (or set `BLOOD_BIN`). On Windows also install the MSVC C++ Build Tools + Windows SDK.
   `cargo build` runs `blood build bestell_core --emit cdylib|staticlib` automatically via
-  `build.rs`; no compiled Blood library is committed.
+  `build.rs`; no compiled Blood library is committed. macOS builds require Apple Silicon
+  (Blood 0.0.30 only supports `staticlib` on `aarch64-apple-darwin`).
 
 ### Run Desktop App in Dev Mode
 ```bash

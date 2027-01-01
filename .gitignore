@@ -1,6 +1,9 @@
 # Local planning docs (never committed)
 .plan/
 
+# Blood compiler cache/artifacts
+.blood/
+
 # Local environment overrides (never commit secrets or private URLs)
 .env
 .env.*

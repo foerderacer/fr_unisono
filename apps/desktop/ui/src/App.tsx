@@ -947,6 +947,7 @@ export function App() {
         />
       ) : activeModule?.id === "orders" ? (
         <OrdersView
+          key={`orders-${quickChatAccountKey ?? "signed-out"}`}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((p) => !p)}
           inspectorOpen={inspectorOpen}

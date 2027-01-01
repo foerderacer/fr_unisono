@@ -124,8 +124,8 @@ describe("OrdersView", () => {
 
     await clickButton("Budgets");
     expect(host.textContent).toContain("Budget areas");
-    expect(host.textContent).toContain("Werkstatt");
-    expect(host.textContent).toContain("F&E Konto");
+    expect(host.textContent).toContain("Workshop");
+    expect(host.textContent).toContain("R&D Account");
   });
 
   it("selects an order and runs the approve transition", async () => {
@@ -193,5 +193,103 @@ describe("OrdersView", () => {
     expect(client.upsertOrder).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Replacement nozzle" }),
     );
+  });
+
+  it("shows a loading status before orders arrive", async () => {
+    let resolveOrders: (orders: typeof PREVIEW_ORDERS) => void = () => {};
+    client.listOrders.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOrders = resolve;
+        }),
+    );
+    await act(async () => {
+      root.render(
+        <OrdersView
+          sidebarOpen={true}
+          onToggleSidebar={() => {}}
+          inspectorOpen={true}
+          onToggleInspector={() => {}}
+          onSetInspectorOpen={onSetInspectorOpen}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Loading orders…");
+    await act(async () => {
+      resolveOrders(PREVIEW_ORDERS);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Carbon fiber sheets 3K twill");
+    expect(host.textContent).not.toContain("Loading orders…");
+  });
+
+  it("exposes budget progress semantics and links budget areas to filtered orders", async () => {
+    await renderView();
+    await clickButton("Budgets");
+    const bars = host.querySelectorAll('[role="progressbar"]');
+    expect(bars.length).toBeGreaterThanOrEqual(6);
+    expect(bars[0].getAttribute("aria-valuetext")).toContain("spent");
+    expect(host.textContent).toContain("Est. remaining");
+
+    const viewOrders = [
+      ...host.querySelectorAll<HTMLButtonElement>("button"),
+    ].find((button) => button.textContent?.includes("View orders"));
+    expect(viewOrders).toBeTruthy();
+    await act(async () => viewOrders!.click());
+    expect(host.textContent).toContain("Carbon fiber sheets 3K twill");
+    expect(host.textContent).not.toContain("PLA filament spool bundle");
+  });
+
+  it("guards unsaved changes in the order editor", async () => {
+    await renderView();
+    const newOrder = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="New order"]',
+    );
+    await act(async () => newOrder!.click());
+    const title = host.querySelector<HTMLInputElement>("#order-title");
+    expect(title).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(title, "Draft title");
+      title!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await clickButton("Cancel");
+    expect(host.querySelector('[role="dialog"]')).toBeTruthy();
+    const discard = [
+      ...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    ].find((button) => button.textContent?.trim() === "Discard");
+    expect(discard).toBeTruthy();
+    await act(async () => discard!.click());
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("requires confirmation before deleting catalog entries", async () => {
+    await renderView();
+    const manage = [...host.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Budgets & accounts"),
+    );
+    expect(manage).toBeTruthy();
+    await act(async () => manage!.click());
+    const trigger = [
+      ...host.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label*="Delete account"]',
+      ),
+    ].find((button) => button.getAttribute("aria-label")?.includes("R&D"));
+    expect(trigger).toBeTruthy();
+    await act(async () => trigger!.click());
+    expect(host.textContent).toContain("will lose this assignment");
+    expect(client.deleteAccount).not.toHaveBeenCalled();
+    const confirm = [
+      ...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    ].find((button) => button.textContent?.trim() === "Delete");
+    expect(confirm).toBeTruthy();
+    await act(async () => confirm!.click());
+    expect(client.deleteAccount).toHaveBeenCalledWith("account-funde");
   });
 });

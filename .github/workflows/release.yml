@@ -26,7 +26,7 @@ jobs:
           - platform: windows-latest
             args: ""
           - platform: macos-latest
-            args: "--target universal-apple-darwin"
+            args: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -91,8 +91,6 @@ jobs:
           '
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -138,7 +136,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "FR Unisono v__VERSION__"
-          releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS universal (.dmg) release."
+          releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS Apple Silicon (.dmg) release."
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ vars.FR_UPDATER_PUBKEY != '' }}
@@ -157,7 +155,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "FR Unisono v__VERSION__"
-          releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS universal (.dmg) release."
+          releaseBody: "Cross-platform Windows (NSIS per-user setup) and macOS Apple Silicon (.dmg) release."
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ vars.FR_UPDATER_PUBKEY != '' }}

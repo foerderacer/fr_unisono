@@ -173,3 +173,21 @@ jobs:
         env:
           FR_DEFAULT_NEXTCLOUD_URL: ${{ vars.FR_DEFAULT_NEXTCLOUD_URL }}
         run: npm run tauri -- build --no-bundle
+
+      - name: Verify Windows Blood runtime bundling resource
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/src-tauri/tauri.windows.conf.json'
+          $resources = (Get-Content $configPath -Raw | ConvertFrom-Json).bundle.resources
+          $entry = $resources.PSObject.Properties | Select-Object -First 1
+          if (-not $entry -or $entry.Value -ne 'bestell_core.dll') {
+            throw 'tauri.windows.conf.json must bundle bestell_core.dll next to the executable.'
+          }
+          $source = [System.IO.Path]::GetFullPath((Join-Path (Split-Path $configPath -Parent) $entry.Name))
+          if (-not (Test-Path $source)) {
+            throw "Missing bundled Blood runtime at $source"
+          }
+          if ((Get-Item $source).Length -le 0) {
+            throw "Bundled Blood runtime at $source is empty."
+          }
