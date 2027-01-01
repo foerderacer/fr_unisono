@@ -181,23 +181,20 @@ pub(super) fn parse_attachment(
                 .unwrap_or(false);
 
     if is_pdf {
-        match embedded_xml(bytes) {
-            Ok(Some(xml)) => {
+        match pdf_source(bytes) {
+            Ok(PdfSource::Embedded(xml)) => {
                 fields = from_xml(&xml);
                 text = limit_text(&xml);
                 fields.scanned = !fields.structured;
             }
             Err(_) => fields.scanned = true,
-            Ok(None) => (),
-        }
-        if !fields.structured && !fields.scanned {
-            let extracted =
-                pdf_text(bytes).or_else(|| pdf_extract::extract_text_from_mem(bytes).ok());
-            if let Some(extracted) = extracted.filter(|s| !s.trim().is_empty()) {
-                (fields, text) = extracted_text(&extracted, body, sender);
-            } else {
-                fields.scanned = true;
-                fields.vendor = Some(clean_vendor(sender));
+            Ok(PdfSource::Pages(count)) => {
+                if let Some((extracted, complete)) = pdf_page_text(bytes, count) {
+                    (fields, text) = extracted_text(&extracted, body, sender);
+                    fields.incomplete_text |= !complete;
+                } else {
+                    fields.scanned = true;
+                }
             }
         }
     } else if is_xml {
@@ -231,7 +228,25 @@ fn extracted_text(raw: &str, body: &str, sender: &str) -> (InvoiceFields, String
     (fields, text)
 }
 
-/// Prefer Poppler's `pdftotext` when installed; fall back to the bundled Rust
+// Keep page boundaries until coverage is checked. An extractor can return
+// success with blank pages or stop early after the first readable page.
+fn pdf_page_text(bytes: &[u8], expected: usize) -> Option<(String, bool)> {
+    let pages: Vec<String> = match pdf_text(bytes) {
+        Some(text) => text.split_terminator('\u{c}').map(str::to_owned).collect(),
+        None => pdf_extract::extract_text_from_mem_by_pages(bytes).ok()?,
+    };
+    if pages.iter().all(|page| page.trim().is_empty()) {
+        return None;
+    }
+    let complete = pages.len() == expected
+        && pages.iter().all(|page| {
+            // A page number or short running header alone is insufficient.
+            page.chars().filter(|c| c.is_alphabetic()).nth(11).is_some()
+        });
+    Some((pages.join("\n"), complete))
+}
+
+/// Prefer Poppler's pdftotext when installed; fall back to the bundled Rust
 /// extractor everywhere else. Reads from stdin so no temporary file is needed.
 fn pdf_text(bytes: &[u8]) -> Option<String> {
     use std::io::{Read, Write};
@@ -323,10 +338,15 @@ fn trimmed_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Ok(None) is reserved for ordinary PDFs. A broken or ambiguous attachment
-/// tree must never allow visible text to override a structured credit note.
-fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
-    use lopdf::{Error, decode_text_string};
+enum PdfSource {
+    Embedded(String),
+    Pages(usize),
+}
+
+/// A broken or ambiguous attachment tree must never allow visible text or
+/// another embedded invoice to override a structured credit note.
+fn pdf_source(bytes: &[u8]) -> lopdf::Result<PdfSource> {
+    use lopdf::Error;
     let doc = lopdf::Document::load_mem(bytes)?;
     let catalog = doc.catalog()?;
     let mut files = Vec::new();
@@ -359,9 +379,8 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
                     {
                         return Err(Error::InvalidStream("Invalid embedded file list".into()));
                     }
-                    for [key, file] in pairs {
-                        let name = decode_text_string(doc.dereference(key)?.1)?;
-                        files.push((Some(name), file));
+                    for [_, file] in pairs {
+                        files.push(file);
                     }
                 }
             }
@@ -372,7 +391,6 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
     // including direct dictionaries embedded in arrays and stream metadata.
     let mut pending = vec![doc.trailer.get(b"Root")?];
     let mut seen = std::collections::HashSet::new();
-    let mut advertised = !files.is_empty();
     while let Some(object) = pending.pop() {
         let (id, object) = doc.dereference(object)?;
         if id.is_some_and(|id| !seen.insert(id)) {
@@ -392,47 +410,45 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
             if associated.is_empty() || files.len() + associated.len() > 512 {
                 return Err(Error::InvalidStream("Invalid associated files".into()));
             }
-            advertised = true;
-            files.extend(associated.iter().map(|file| (None, file)));
+            files.extend(associated);
         }
         // A file-attachment annotation can point straight at a file spec
         // without an AF array or an embedded file name tree.
         if dict.has(b"EF") {
-            advertised = true;
             if files.len() >= 1024 {
                 return Err(Error::ReferenceLimit);
             }
-            files.push((None, object));
+            files.push(object);
         }
         pending.extend(dict.iter().map(|(_, value)| value));
     }
+    if files.is_empty() {
+        let count = doc.get_pages().len();
+        let declared = catalog
+            .get_deref(b"Pages", &doc)?
+            .as_dict()?
+            .get_deref(b"Count", &doc)?
+            .as_i64()?;
+        if count == 0 || count > 500 || declared != count as i64 {
+            return Err(Error::InvalidStream("Unverified PDF page count".into()));
+        }
+        return Ok(PdfSource::Pages(count));
+    }
+    // Treat every associated stream as evidence, including platform-specific
+    // file variants. A filename or MIME type cannot prove a file is unrelated.
+    // Only one unambiguous payload (possibly referenced repeatedly) can pass.
     let mut xml = None;
     let mut streams = std::collections::HashSet::new();
-    for (name, spec) in files {
+    for spec in files {
         let file = doc.dereference(spec)?.1.as_dict()?;
-        let mut is_xml = name.is_some_and(|s| s.trim().to_ascii_lowercase().ends_with(".xml"));
-        for key in [b"F".as_slice(), b"UF"] {
-            if file.has(key) {
-                let filename = decode_text_string(file.get_deref(key, &doc)?)?;
-                is_xml |= filename.trim().to_ascii_lowercase().ends_with(".xml");
-            }
-        }
         let ef = file.get_deref(b"EF", &doc)?.as_dict()?;
-        if !ef.has(b"F") && !ef.has(b"UF") {
+        if ef.is_empty() {
             return Err(Error::DictKey("F".into()));
         }
-        for key in [b"F".as_slice(), b"UF"] {
-            if !ef.has(key) {
-                continue;
-            }
-            let (id, object) = doc.dereference(ef.get(key)?)?;
+        for (_, entry) in ef.iter() {
+            let (id, object) = doc.dereference(entry)?;
             let stream = object.as_stream()?;
-            let xml_mime = stream
-                .dict
-                .get_deref(b"Subtype", &doc)
-                .and_then(|s| s.as_name())
-                .is_ok_and(|s| s.to_ascii_lowercase().ends_with(b"xml"));
-            if !(is_xml || xml_mime) || id.is_some_and(|id| !streams.insert(id)) {
+            if id.is_some_and(|id| !streams.insert(id)) {
                 continue;
             }
             let text = String::from_utf8(stream.get_plain_content()?)
@@ -443,12 +459,8 @@ fn embedded_xml(bytes: &[u8]) -> lopdf::Result<Option<String>> {
             xml = Some(text);
         }
     }
-    if advertised && xml.is_none() {
-        return Err(Error::InvalidStream(
-            "Unrecognized associated document".into(),
-        ));
-    }
-    Ok(xml)
+    xml.map(PdfSource::Embedded)
+        .ok_or_else(|| Error::InvalidStream("Unrecognized associated document".into()))
 }
 
 fn local_name<'a>(node: roxmltree::Node<'a, '_>) -> &'a str {
@@ -1256,6 +1268,99 @@ mod tests {
         let mut result = Vec::new();
         doc.save_to(&mut result).unwrap();
         result
+    }
+
+    #[test]
+    fn image_only_second_page_prevents_posting_the_first_page_balance() {
+        use super::super::decision::{History, assess, normalize_key};
+        use lopdf::{Document, Stream, dictionary};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        let bytes = sample_pdf("Balance due: 119.00 EUR", None);
+        let first = parse_attachment("invoice.pdf", "", &bytes, "", "").0;
+        assert!(assess(&first, &history).auto_add);
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let pages = doc
+            .catalog()
+            .unwrap()
+            .get(b"Pages")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 2, "Height" => 2, "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceGray"
+            },
+            vec![255, 0, 0, 255],
+        ));
+        let contents = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 500 0 0 700 40 40 cm /Scan Do Q".to_vec(),
+        ));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Scan" => image } },
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        let tree = doc.get_object_mut(pages).unwrap().as_dict_mut().unwrap();
+        tree.get_mut(b"Kids")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(page.into());
+        tree.set("Count", 2);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let (fields, _) = parse_attachment("invoice.pdf", "", &pdf, "", "");
+        assert!(fields.incomplete_text || fields.scanned);
+        assert_eq!(fields.payable_cents(), None);
+        assert!(!assess(&fields, &history).auto_add);
+    }
+
+    #[test]
+    fn disguised_page_settlement_cannot_hide_beside_a_valid_invoice() {
+        use super::super::decision::{History, assess, normalize_key};
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut history = History::default();
+        history.vendors.insert(normalize_key("Example Parts"));
+        let invoice = "<CrossIndustryInvoice>
+            <ExchangedDocument><ID>123</ID><TypeCode>380</TypeCode></ExchangedDocument>
+            <SellerTradeParty><Name>Example Parts</Name></SellerTradeParty>
+            <BuyerTradeParty><Name>FoerdeRacer</Name></BuyerTradeParty>
+            <InvoiceCurrencyCode>EUR</InvoiceCurrencyCode>
+            <TaxBasisTotalAmount>100.00</TaxBasisTotalAmount>
+            <TaxTotalAmount>19.00</TaxTotalAmount>
+            <GrandTotalAmount>119.00</GrandTotalAmount>
+        </CrossIndustryInvoice>";
+        let bytes = sample_pdf("Balance due: 119.00 EUR", Some(("direct", invoice)));
+        let first = parse_attachment("invoice.pdf", "", &bytes, "", "").0;
+        assert!(assess(&first, &history).auto_add);
+        for extra in [invoice.replace("380", "261").into_bytes(), vec![0xff, 0x00]] {
+            let mut doc = Document::load_mem(&bytes).unwrap();
+            let page = doc.get_pages()[&1];
+            let stream = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "EmbeddedFile", "Subtype" => "application/octet-stream"
+                },
+                extra,
+            ));
+            let spec = doc.add_object(dictionary! {
+                "Type" => "Filespec", "F" => Object::string_literal("settlement.dat"),
+                "EF" => dictionary! { "F" => stream }
+            });
+            doc.get_object_mut(page)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("AF", vec![spec.into()]);
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+            let fields = parse_attachment("invoice.pdf", "", &pdf, "Invoice", "").0;
+            assert!(fields.scanned);
+            assert!(!assess(&fields, &history).auto_add);
+        }
     }
 
     #[test]
