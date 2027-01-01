@@ -105,8 +105,13 @@ fn main() {
 
     // Windows loads the Blood DLL from the executable/test directory at runtime. Cargo places
     // binaries in target/<profile> and test executables in target/<profile>/deps.
+    // OUT_DIR lives at target/<profile>/build/<package>/<hash>/out (or an older flat layout), so
+    // find the nearest `build` ancestor and use its parent as the profile directory.
     if let Some(shared) = runtime_lib
-        && let Some(profile_dir) = out_dir.ancestors().nth(3)
+        && let Some(profile_dir) = out_dir
+            .ancestors()
+            .find(|path| path.file_name().is_some_and(|name| name == "build"))
+            .and_then(Path::parent)
     {
         for destination in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
             if destination.is_dir() {
