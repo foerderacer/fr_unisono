@@ -469,16 +469,8 @@ impl FinanceLedger {
                            AND (e.id IS NOT NULL OR (c.decision IN ('auto','entry')
                              AND EXISTS (SELECT 1 FROM finance_entries e2
                                WHERE e2.account_scope=?1 AND e2.kind='invoice'
-                                 AND e2.vendor=?4 AND e2.currency=?6
-                                 AND e2.amount_cents BETWEEN ?5 - 100 AND ?5 + 100)))",
-                        params![
-                            account_scope,
-                            fp,
-                            candidate,
-                            vendor,
-                            req.amount_cents,
-                            currency
-                        ],
+                                 AND e2.kind='invoice')))",
+                        params![account_scope, fp, candidate],
                         |r| r.get(0),
                     )
                     .map_err(sqlite_err)?;

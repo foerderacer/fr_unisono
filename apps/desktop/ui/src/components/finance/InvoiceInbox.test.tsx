@@ -76,7 +76,7 @@ it("shows the email text and extracted invoice fields on a candidate", async () 
         invoiceNumber: "RE-101", vendor: "Example GmbH", recipient: null,
         netCents: 20000, vatCents: 3800, grossCents: 23800, currency: "EUR",
         issueDate: "2026-03-01", dueDate: "2026-03-15", iban: null,
-        kind: "invoice", structured: false, scanned: false, hasText: true, currencyMismatch: false, prepaidCents: null,
+        kind: "invoice", structured: false, scanned: false, hasText: true, currencyMismatch: false, prepaidCents: null, duePayableCents: null,
       },
     }],
   });

@@ -168,7 +168,6 @@ impl FinanceLedger {
                                 promoted = true;
                                 retry_later = false;
                             }
-                            break;
                         }
                         Ok(false) => (),
                         Err(()) => {
@@ -240,7 +239,7 @@ impl FinanceLedger {
             "INSERT INTO finance_candidates
             (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-            ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+            ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
             params![
                 Uuid::new_v4().to_string(),
                 scope,
@@ -302,7 +301,10 @@ impl FinanceLedger {
                 "SELECT id,message_id,attachment_id,sender,subject,received,coalesce(body,''),
                         coalesce(attachments_json,'')
                  FROM finance_candidates
-                 WHERE scope=?1 AND mailbox=?2 AND decision IS NULL AND analysis_state IS NULL
+                 WHERE scope=?1 AND mailbox=?2 AND decision IS NULL
+                   AND (analysis_state IS NULL
+                        OR (analysis_state='retry'
+                            AND (analysis_next_try IS NULL OR analysis_next_try <= unixepoch())))
                  ORDER BY (reason LIKE 'Attachment · %') DESC, received DESC, id
                  LIMIT ?3",
             )
@@ -480,6 +482,17 @@ impl FinanceLedger {
             .map(|(_, data)| format!("{:x}", Sha256::digest(data)));
         if let Some(fp) = &fingerprint
             && history.fingerprints.contains(fp)
+            && !self
+                .conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .query_row(
+                    "SELECT count(*) FROM finance_candidates WHERE id=?1 AND fingerprint=?2",
+                    params![item.id, fp],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                == 0
         {
             assessment.auto_add = false;
             assessment.summary = "Review required · duplicate attachment".into();
@@ -917,7 +930,9 @@ fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanc
         vendor,
         description: description.chars().take(2000).collect(),
         category: "General".into(),
-        amount_cents: fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0),
+        amount_cents: fields
+            .due_payable_cents
+            .unwrap_or_else(|| fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)),
         currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
         entry_date: date,
         status: FinanceEntryStatus::Pending,

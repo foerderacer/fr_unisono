@@ -697,3 +697,74 @@ fn jev_retry_state_skips_recent_failure_and_allows_later_retry() {
             == 1
     );
 }
+
+#[test]
+fn one_message_with_two_invoice_attachments_creates_two_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    let mut batch = page();
+    batch.messages = vec![Message {
+        id: "m-both".into(),
+        subject: "Unterlagen".into(),
+        attachments: vec![
+            Attachment {
+                id: "a1".into(),
+                name: "Rechnung_1.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                id: "a2".into(),
+                name: "Rechnung_2.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+        ],
+        ..Default::default()
+    }];
+    ledger.save_page("a", &login(), batch, false).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 2);
+    {
+        let db = ledger.conn.lock().unwrap();
+        let ids: Vec<String> = db
+            .query_row(
+                "SELECT group_concat(attachment_id) FROM finance_candidates WHERE scope='a'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .expect("attachment ids")
+            .split(',')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(ids.len(), 2);
+    }
+}
+
+#[test]
+fn disconnect_keeps_retained_queue_scoped_to_the_last_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = FinanceLedger::open(dir.path().join("finance.sqlite")).unwrap();
+    let first = login();
+    let second = MailLogin {
+        username: "second".into(),
+        ..login()
+    };
+    let mut batch1 = page();
+    batch1.messages = vec![Message {
+        id: "m1".into(),
+        subject: "Rechnung 1".into(),
+        ..Default::default()
+    }];
+    ledger.save_page("a", &first, batch1, false).unwrap();
+    let mut batch2 = page();
+    batch2.messages = vec![Message {
+        id: "m2".into(),
+        subject: "Rechnung 2".into(),
+        ..Default::default()
+    }];
+    ledger.save_page("a", &second, batch2, false).unwrap();
+    ledger.mail_action("a", MailAction::Disconnect).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 1);
+    assert_eq!(review.candidates[0].subject, "Rechnung 2");
+}

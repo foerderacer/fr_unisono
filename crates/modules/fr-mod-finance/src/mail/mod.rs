@@ -166,9 +166,9 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS finance_candidates (
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
-            message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+            message_id TEXT NOT NULL, attachment_id TEXT, sender TEXT NOT NULL, subject TEXT NOT NULL,
             received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
-            UNIQUE(scope, mailbox, message_id)
+            UNIQUE(scope, mailbox, message_id, attachment_id)
         );
         CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
         CREATE TABLE IF NOT EXISTS finance_mail_labels (
@@ -182,6 +182,9 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             received TEXT NOT NULL, body TEXT, attachments_json TEXT,
             done INTEGER NOT NULL DEFAULT 0, next_try INTEGER,
             UNIQUE(scope, mailbox, message_id)
+        );
+        CREATE TABLE IF NOT EXISTS finance_meta (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS finance_staging_queue
             ON finance_mail_staging(scope, done, received DESC);
@@ -251,6 +254,40 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
+    // Rebuild older tables whose uniqueness excluded attachment_id so a single
+    // message can carry multiple invoice candidates.
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='finance_candidates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if table_sql
+        .as_deref()
+        .is_some_and(|sql| sql.contains("UNIQUE(scope, mailbox, message_id)"))
+    {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE finance_candidates RENAME TO finance_candidates_old;
+             CREATE TABLE finance_candidates (
+                 id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+                 message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+                 received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
+                 analysis_state TEXT, analysis_json TEXT, attachment_id TEXT,
+                 attachment_name TEXT, attachment_path TEXT, fingerprint TEXT,
+                 body TEXT, attachments_json TEXT, auto_added INTEGER NOT NULL DEFAULT 0,
+                 invoice_identity TEXT, entry_id TEXT, analysis_next_try INTEGER,
+                 UNIQUE(scope, mailbox, message_id, attachment_id)
+             );
+             INSERT INTO finance_candidates SELECT * FROM finance_candidates_old;
+             DROP TABLE finance_candidates_old;
+             CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
+             COMMIT;",
+        )
+        .map_err(sqlite_err)?;
+    }
     Ok(())
 }
 
@@ -280,14 +317,25 @@ pub(super) fn active_mailbox_from_db(db: &Connection, scope: &str) -> Result<Opt
         )
         .optional()
         .map_err(sqlite_err)?;
-    Ok(row.map(|(server, username)| {
-        MailLogin {
-            server,
-            username,
-            password: String::new(),
-        }
-        .key(scope)
-    }))
+    if let Some((server, username)) = row {
+        return Ok(Some(
+            MailLogin {
+                server,
+                username,
+                password: String::new(),
+            }
+            .key(scope),
+        ));
+    }
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT value FROM finance_meta WHERE key='last_mailbox'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    Ok(stored.and_then(|v| v.strip_prefix(&format!("{scope}\0")).map(str::to_owned)))
 }
 
 fn invalid(message: &str) -> FrError {
@@ -381,11 +429,6 @@ impl MailLogin {
 }
 
 impl FinanceLedger {
-    pub(super) fn active_mailbox(&self, scope: &str) -> Result<Option<String>> {
-        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        active_mailbox_from_db(&db, scope)
-    }
-
     pub fn mail_review(&self, scope: &str) -> Result<MailReview> {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut review = MailReview {
@@ -444,7 +487,7 @@ impl FinanceLedger {
             .optional()
             .map_err(sqlite_err)?
             .flatten();
-        if state.as_deref() != Some("done") {
+        if !matches!(state.as_deref(), Some("done") | Some("retry")) {
             return Err(invalid(
                 "Wait for automatic verification before saving this message.",
             ));
@@ -455,13 +498,13 @@ impl FinanceLedger {
     pub fn mail_action(&self, scope: &str, action: MailAction) -> Result<()> {
         match action {
             MailAction::Label { id, label } => {
-                let mailbox = self.active_mailbox(scope)?;
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mailbox = active_mailbox_from_db(&db, scope)?;
                 review::label(&db, scope, mailbox.as_deref(), &id, label)
             }
             MailAction::Dismiss(id) => {
-                let mailbox = self.active_mailbox(scope)?;
                 let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mailbox = active_mailbox_from_db(&db, scope)?;
                 resolve(&db, scope, mailbox.as_deref(), &id, "dismissed")
             }
             MailAction::Check => self.scan_inbox(scope, true),
@@ -529,11 +572,17 @@ impl FinanceLedger {
                         Ok(()) | Err(keyring::Error::NoEntry) => (),
                         Err(_) => return Err(invalid(KEY_ERROR)),
                     }
-                    self.conn
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .execute("DELETE FROM finance_mail WHERE scope=?1", [scope])
-                        .map_err(sqlite_err)?;
+                    {
+                        let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(mailbox) = active_mailbox_from_db(&db, scope)? {
+                            let _ = db.execute(
+                                "INSERT OR REPLACE INTO finance_meta(key,value) VALUES ('last_mailbox',?1)",
+                                [format!("{scope}\0{mailbox}")],
+                            );
+                        }
+                        db.execute("DELETE FROM finance_mail WHERE scope=?1", [scope])
+                            .map_err(sqlite_err)?;
+                    }
                 }
                 Ok(())
             }
@@ -628,12 +677,47 @@ impl FinanceLedger {
         let tx = db.transaction().map_err(sqlite_err)?;
         let mailbox = login.key(scope);
         for message in page.messages {
-            if let Some(reason) = message.reason() {
+            let attachments_json = serde_json::to_string(&message.attachments).unwrap_or_default();
+            let body = message.body.chars().take(4000).collect::<String>();
+            let matches: Vec<&Attachment> = message
+                .attachments
+                .iter()
+                .filter(|a| invoice_term(&a.name))
+                .collect();
+            if !matches.is_empty() {
+                for att in matches {
+                    let reason = format!(
+                        "{}{}",
+                        review::ATTACHMENT_PREFIX,
+                        att.name.chars().take(180).collect::<String>()
+                    );
+                    tx.execute(
+                        "INSERT INTO finance_candidates
+                        (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
+                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                        ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            scope,
+                            mailbox,
+                            message.id,
+                            att.id,
+                            message.sender,
+                            message.subject,
+                            message.received,
+                            reason,
+                            body,
+                            attachments_json,
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
+                }
+            } else if let Some(reason) = message.reason() {
                 tx.execute(
                     "INSERT INTO finance_candidates
-                    (id,scope,mailbox,message_id,sender,subject,received,reason,body,attachments_json)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-                    ON CONFLICT(scope,mailbox,message_id) DO NOTHING",
+                    (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
+                    VALUES (?1,?2,?3,?4,'',?5,?6,?7,?8,?9,?10)
+                    ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
                     params![
                         Uuid::new_v4().to_string(),
                         scope,
@@ -643,8 +727,8 @@ impl FinanceLedger {
                         message.subject,
                         message.received,
                         reason,
-                        message.body.chars().take(4000).collect::<String>(),
-                        serde_json::to_string(&message.attachments).unwrap_or_default()
+                        body,
+                        attachments_json,
                     ],
                 )
                 .map_err(sqlite_err)?;

@@ -200,6 +200,7 @@ pub(super) fn state_text(
             "vat": fields.vat_cents,
             "gross": fields.gross_cents,
             "prepaid": fields.prepaid_cents,
+            "duePayable": fields.due_payable_cents,
             "currency": fields.currency,
             "issueDate": fields.issue_date,
             "dueDate": fields.due_date,
@@ -216,7 +217,7 @@ fn limit(text: &str, max: usize) -> String {
 /// Jev classifies document type and recipient only; strip bank account numbers.
 fn redact_ibans(text: &str) -> String {
     let Ok(re) =
-        regex::Regex::new(r"(?i)\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
+        regex::Regex::new(r"(?i)\b[A-Z]{2}\d{2}(?:\s*[A-Z0-9]{4}){2,7}(?:\s*[A-Z0-9]{1,4})?\b")
     else {
         return text.to_owned();
     };
@@ -252,7 +253,7 @@ mod tests {
             &super::super::document::InvoiceFields::default(),
             "Rechnung",
             "vendor@example.org",
-            "IBAN de89\n3704\n0044\n0532\n0130\n00",
+            "IBAN de89\r\n  3704\r\n  0044\r\n  0532\r\n  0130\r\n  00",
             "Zahlung auf DE89370400440532013000",
         );
         assert!(

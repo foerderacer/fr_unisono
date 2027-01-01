@@ -59,6 +59,8 @@ pub struct InvoiceFields {
     pub currency_mismatch: bool,
     #[specta(type = Option<f64>)]
     pub prepaid_cents: Option<i64>,
+    #[specta(type = Option<f64>)]
+    pub due_payable_cents: Option<i64>,
 }
 
 impl InvoiceFields {
@@ -428,7 +430,10 @@ fn from_xml(text: &str) -> InvoiceFields {
             .map(str::to_owned);
         let gross =
             child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
-        f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_cents);
+        f.prepaid_cents = child_text(root, "TotalPrepaidAmount")
+            .or_else(|| child_text(root, "PrepaidAmount"))
+            .and_then(parse_cents);
+        f.due_payable_cents = child_text(root, "DuePayableAmount").and_then(parse_cents);
         // Validate net + VAT against the declared grand total, not the balance
         // remaining after prepayment.
         f.gross_cents = gross;
@@ -469,6 +474,8 @@ fn from_xml(text: &str) -> InvoiceFields {
                     | "TaxBasisTotalAmount"
                     | "TaxTotalAmount"
                     | "PrepaidAmount"
+                    | "TotalPrepaidAmount"
+                    | "DuePayableAmount"
             )
         })
         .filter_map(|n| n.attribute("currencyID").map(str::to_ascii_uppercase))
@@ -946,6 +953,23 @@ mod tests {
         assert_eq!(f.gross_cents, Some(23800));
         assert_eq!(f.prepaid_cents, Some(1000));
         assert!(!f.currency_mismatch);
+
+        let en16931 = prepaid_xml
+            .replace("<ram:PrepaidAmount>10.00</ram:PrepaidAmount>", "")
+            .replace(
+                "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount>",
+                "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount><ram:TotalPrepaidAmount>10.00</ram:TotalPrepaidAmount><ram:DuePayableAmount>228.00</ram:DuePayableAmount>",
+            );
+        let (f, _) = parse_attachment(
+            "xrechnung.xml",
+            "application/xml",
+            en16931.as_bytes(),
+            "",
+            "",
+        );
+        assert_eq!(f.gross_cents, Some(23800));
+        assert_eq!(f.prepaid_cents, Some(1000));
+        assert_eq!(f.due_payable_cents, Some(22800));
     }
 
     #[test]

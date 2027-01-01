@@ -135,6 +135,25 @@ pub(super) fn assess(fields: &InvoiceFields, history: &History) -> Assessment {
             0,
         ),
     }
+    if let Some(due) = fields.due_payable_cents {
+        let prepaid = fields.prepaid_cents.unwrap_or(0);
+        let expected = fields.gross_cents.map(|gross| gross - prepaid);
+        if expected.is_none() || (expected.unwrap() - due).abs() > 2 {
+            add!(
+                "Payable balance",
+                CheckStatus::Warning,
+                "Due payable amount does not match grand total minus prepayment.",
+                0,
+            );
+        } else {
+            add!(
+                "Payable balance",
+                CheckStatus::Pass,
+                "Declared payable balance matches grand total and prepayment.",
+                5,
+            );
+        }
+    }
     if fields.currency_mismatch {
         add!(
             "Currency check",
