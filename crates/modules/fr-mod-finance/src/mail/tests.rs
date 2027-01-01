@@ -807,3 +807,49 @@ fn table_rebuild_preserves_labels_and_foreign_key_with_foreign_keys_enabled() {
         .unwrap();
     assert!(fk.contains("REFERENCES finance_candidates(id)"));
 }
+
+#[test]
+fn legacy_null_and_empty_attachment_ids_are_reconciled_before_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE finance_entries (
+           id TEXT PRIMARY KEY, account_scope TEXT NOT NULL, kind TEXT NOT NULL,
+           vendor TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+           amount_cents INTEGER NOT NULL, currency TEXT NOT NULL, entry_date TEXT NOT NULL,
+           status TEXT NOT NULL, cloud_file_path TEXT, invoice_identity TEXT,
+           created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+         INSERT INTO finance_entries VALUES
+           ('e1','a','invoice','Example GmbH','Rechnung','General',11900,'EUR','2026-01-01','pending',NULL,NULL,'2026-01-01','2026-01-01');
+         CREATE TABLE finance_candidates (
+           id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
+           message_id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+           received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
+           attachment_id TEXT, entry_id TEXT
+         );
+         INSERT INTO finance_candidates VALUES
+           ('c1','a','box','m1','s','Rechnung','2026-01-01','Body',NULL,NULL,NULL),
+           ('c2','a','box','m1','s','Rechnung','2026-01-01','Body',NULL,'','e1');
+         CREATE TABLE finance_mail_labels (
+           candidate TEXT PRIMARY KEY REFERENCES finance_candidates(id) ON DELETE CASCADE,
+           invoice INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'ranking'
+         );
+         INSERT INTO finance_mail_labels VALUES ('c2',1,'accepted');",
+    )
+    .unwrap();
+    drop(conn);
+    let ledger = FinanceLedger::open(&path).unwrap();
+    let review = ledger.mail_review("a").unwrap();
+    assert_eq!(review.candidates.len(), 1);
+    assert_eq!(review.candidates[0].label, InvoiceLabel::Invoice);
+    let db = ledger.conn.lock().unwrap();
+    let total: i64 = db
+        .query_row("SELECT count(*) FROM finance_candidates", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 1);
+    let entry_link: String = db
+        .query_row("SELECT entry_id FROM finance_candidates", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(entry_link, "e1");
+}

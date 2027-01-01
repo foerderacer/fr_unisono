@@ -391,11 +391,15 @@ fn from_xml(text: &str) -> InvoiceFields {
         f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_xml_cents);
         f.payable_rounding_cents =
             child_text(root, "PayableRoundingAmount").and_then(parse_xml_cents);
-        let prepaid = f.prepaid_cents.unwrap_or(0);
-        f.gross_cents = payable.map(|p| p + prepaid);
-        f.due_payable_cents = payable;
         f.net_cents = child_text(root, "TaxExclusiveAmount").and_then(parse_xml_cents);
         f.vat_cents = child_text(root, "TaxAmount").and_then(parse_xml_cents);
+        let prepaid = f.prepaid_cents.unwrap_or(0);
+        let rounding = f.payable_rounding_cents.unwrap_or(0);
+        f.gross_cents = child_text(root, "TaxInclusiveAmount")
+            .and_then(cents_with_currency(&mut f.currency))
+            .or_else(|| f.net_cents.zip(f.vat_cents).map(|(net, vat)| net + vat))
+            .or_else(|| payable.map(|p| p + prepaid - rounding));
+        f.due_payable_cents = payable;
         f.iban = root
             .descendants()
             .find(|n| local_name(*n) == "PayeeFinancialAccount")
@@ -826,18 +830,29 @@ fn find_amount_filtered(
         }
         for cap in re.captures_iter(line) {
             // Skip percentages such as "19 %" before an amount on the same line.
-            let after = &line[cap.get(0).unwrap().end()..];
-            if after.trim_start().starts_with('%') {
+            let following = line[cap.get(0).unwrap().end()..].trim_start();
+            if following.starts_with('%') {
                 continue;
             }
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
+            const ISOS: [&str; 8] = ["EUR", "USD", "GBP", "CHF", "DKK", "SEK", "NOK", "PLN"];
+            let prefix_iso = cap
+                .get(1)
+                .map(|m| m.as_str().trim().to_ascii_uppercase())
+                .filter(|v| ISOS.contains(&v.as_str()));
+            let suffix_iso = following
+                .get(..3)
+                .map(|v| v.to_ascii_uppercase())
+                .filter(|v| ISOS.contains(&v.as_str()));
+            let direct_currency = cap
+                .get(3)
+                .map(|m| currency_from_symbol(m.as_str()))
+                .or(suffix_iso)
+                .or(prefix_iso);
+            let currency = direct_currency.clone().or_else(|| find_currency(line));
             let has_decimal = raw.contains([',', '.']);
-            let following = line[cap.get(0).unwrap().end()..].trim_start();
-            let iso = following.get(..3).unwrap_or_default().to_ascii_uppercase();
-            let currency_adjacent = cap.get(3).is_some()
-                && ["EUR", "USD", "GBP", "CHF", "DKK", "SEK", "NOK", "PLN"].contains(&iso.as_str());
-            if (has_decimal || currency_adjacent)
-                && let Some(mut cents) = parse_cents(raw)
+            if (has_decimal || direct_currency.is_some())
+                && let Some(mut cents) = parse_text_cents(raw, direct_currency.is_some())
             {
                 if cap
                     .get(1)
@@ -845,17 +860,6 @@ fn find_amount_filtered(
                 {
                     cents = -cents;
                 }
-                let currency = cap
-                    .get(1)
-                    .map(|m| {
-                        m.as_str()
-                            .trim()
-                            .trim_start_matches('-')
-                            .trim()
-                            .to_ascii_uppercase()
-                    })
-                    .or_else(|| cap.get(3).map(|m| currency_from_symbol(m.as_str())))
-                    .or_else(|| find_currency(line));
                 return (Some(cents), currency);
             }
         }
@@ -871,6 +875,20 @@ fn currency_from_symbol(symbol: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+fn parse_text_cents(raw: &str, allow_integer: bool) -> Option<i64> {
+    if !raw.contains([',', '.']) {
+        if !allow_integer {
+            return None;
+        }
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.len() > 12 {
+            return None;
+        }
+        return digits.parse::<i64>().ok()?.checked_mul(100);
+    }
+    parse_cents(raw)
 }
 
 fn parse_cents(raw: &str) -> Option<i64> {
@@ -1030,6 +1048,32 @@ mod tests {
         assert_eq!(parse_xml_cents("10"), Some(1000));
         assert_eq!(parse_xml_cents("228"), Some(22800));
         assert_eq!(parse_xml_cents("10.5"), Some(1050));
+        let rounded_cii = xml
+            .replace(
+                "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount>",
+                "<ram:GrandTotalAmount>238.00</ram:GrandTotalAmount><ram:TotalPrepaidAmount>10.00</ram:TotalPrepaidAmount><ram:RoundingAmount>0.50</ram:RoundingAmount><ram:DuePayableAmount>228.50</ram:DuePayableAmount>",
+            );
+        let (f, _) = parse_attachment(
+            "xrechnung.xml",
+            "application/xml",
+            rounded_cii.as_bytes(),
+            "",
+            "",
+        );
+        assert_eq!(f.gross_cents, Some(23800));
+        assert_eq!(f.prepaid_cents, Some(1000));
+        assert_eq!(f.payable_rounding_cents, Some(50));
+        assert_eq!(f.due_payable_cents, Some(22850));
+        let checks =
+            super::super::decision::assess(&f, &super::super::decision::History::default()).checks;
+        for name in ["Math check", "Payable balance"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == name && c.status == super::super::review::CheckStatus::Pass),
+                "{name}: {checks:?}"
+            );
+        }
         let (f, _) = parse_attachment(
             "invoice.pdf",
             "application/pdf",
@@ -1038,6 +1082,22 @@ mod tests {
             "sales@example.org",
         );
         assert_eq!(f.gross_cents, Some(23800));
+        for line in [
+            "AMOUNT DUE 238.00 EUR",
+            "Gesamtbetrag 238 EUR",
+            "Gesamtbetrag EUR 238",
+            "Gesamtbetrag 238 \u{20ac}",
+        ] {
+            let (f, _) = parse_attachment(
+                "invoice.pdf",
+                "application/pdf",
+                line.as_bytes(),
+                "",
+                "sales@example.org",
+            );
+            assert_eq!(f.gross_cents, Some(23800), "{line}");
+            assert_eq!(f.currency.as_deref(), Some("EUR"), "{line}");
+        }
     }
 
     #[test]
@@ -1121,7 +1181,7 @@ mod tests {
         assert_eq!(f.payable_rounding_cents, Some(50));
         assert_eq!(f.prepaid_cents, Some(1000));
         assert_eq!(f.due_payable_cents, Some(22850));
-        assert_eq!(f.gross_cents, Some(23850));
+        assert_eq!(f.gross_cents, Some(23800));
         assert!(!f.currency_mismatch);
         let checks =
             super::super::decision::assess(&f, &super::super::decision::History::default()).checks;

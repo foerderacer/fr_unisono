@@ -216,16 +216,38 @@ fn limit(text: &str, max: usize) -> String {
 }
 
 /// Jev classifies document type and recipient only; strip bank account numbers.
+fn valid_iban_checksum(candidate: &str) -> bool {
+    let rearranged = format!("{}{}", &candidate[4..], &candidate[..4]);
+    let mut remainder = 0u32;
+    for c in rearranged.chars() {
+        if !c.is_ascii_alphanumeric() {
+            return false;
+        }
+        let value = if c.is_ascii_digit() {
+            c.to_digit(10).unwrap()
+        } else {
+            c.to_ascii_uppercase() as u32 - 'A' as u32 + 10
+        };
+        for digit in format!("{value:02}").chars() {
+            remainder = (remainder * 10 + digit.to_digit(10).unwrap()) % 97;
+        }
+    }
+    remainder == 1
+}
+
 fn redact_ibans(text: &str) -> String {
     let Ok(prefix) = regex::Regex::new(r"(?i)[A-Z]{2}\d{2}") else {
         return text.to_owned();
     };
     let mut compact = String::new();
+    // One byte index per compact byte (not per char) for UTF-8-safe slicing.
     let mut byte_indices = Vec::with_capacity(text.len() + 1);
     for (idx, c) in text.char_indices() {
         if !c.is_whitespace() {
+            for _ in 0..c.len_utf8() {
+                byte_indices.push(idx);
+            }
             compact.push(c);
-            byte_indices.push(idx);
         }
     }
     byte_indices.push(text.len());
@@ -236,18 +258,18 @@ fn redact_ibans(text: &str) -> String {
         if start < last {
             continue;
         }
-        let before_ok = text[..byte_indices[start]]
+        let text_start = byte_indices[start];
+        if text[..text_start]
             .chars()
             .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if !before_ok {
+            .is_some_and(|c| c.is_alphanumeric())
+        {
             continue;
         }
-        // Choose the longest valid IBAN length whose end lands on a word boundary
-        // in the original text so trailing prose is never swallowed.
         let mut matched = None;
-        for len in (11..=30).rev() {
-            let end = start + 2 + 2 + len;
+        let mut fallback = None;
+        for len in 11..=30 {
+            let end = start + 4 + len;
             if end > compact.len()
                 || !compact[start + 4..end]
                     .chars()
@@ -260,12 +282,16 @@ fn redact_ibans(text: &str) -> String {
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_alphanumeric());
-            if after_ok {
-                matched = Some((byte_indices[start], text_end));
+            let candidate = &compact[start..end];
+            if valid_iban_checksum(candidate) {
+                matched = Some((text_start, text_end));
                 break;
             }
+            if after_ok && fallback.is_none() {
+                fallback = Some((text_start, text_end));
+            }
         }
-        if let Some((s, e)) = matched {
+        if let Some((s, e)) = matched.or(fallback) {
             out.push_str(&text[last..s]);
             out.push_str("[IBAN]");
             last = e;

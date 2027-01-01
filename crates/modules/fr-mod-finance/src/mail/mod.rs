@@ -253,12 +253,39 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
+    conn.execute_batch("UPDATE finance_candidates SET attachment_id=NULL WHERE attachment_id='';")
+        .map_err(sqlite_err)?;
+    // Reconcile legacy NULL/'' duplicate rows while preserving labels and ledger links.
     conn.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS finance_candidate_identity
+        "UPDATE finance_mail_labels SET candidate = (
+             SELECT MIN(c2.id) FROM finance_candidates c2
+             WHERE c2.scope=c.scope AND c2.mailbox=c.mailbox AND c2.message_id=c.message_id
+               AND ifnull(c2.attachment_id,'')=ifnull(c.attachment_id,'')
+           )
+           FROM finance_candidates c
+           WHERE finance_mail_labels.candidate=c.id
+             AND c.id NOT IN (
+               SELECT MIN(c3.id) FROM finance_candidates c3
+               GROUP BY c3.scope,c3.mailbox,c3.message_id,ifnull(c3.attachment_id,'')
+             );
+         UPDATE finance_candidates SET entry_id = (
+             SELECT d.entry_id FROM finance_candidates d
+             WHERE d.scope=finance_candidates.scope AND d.mailbox=finance_candidates.mailbox
+               AND d.message_id=finance_candidates.message_id
+               AND ifnull(d.attachment_id,'')=ifnull(finance_candidates.attachment_id,'')
+               AND d.id!=finance_candidates.id AND d.entry_id IS NOT NULL
+             LIMIT 1
+           )
+           WHERE entry_id IS NULL;
+         DELETE FROM finance_candidates WHERE id NOT IN (
+             SELECT MIN(c3.id) FROM finance_candidates c3
+             GROUP BY c3.scope,c3.mailbox,c3.message_id,ifnull(c3.attachment_id,'')
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS finance_candidate_identity
              ON finance_candidates(scope, mailbox, message_id, ifnull(attachment_id,''));",
     )
     .map_err(sqlite_err)?;
-    // Migrate the legacy single last_mailbox key to per-account keys.
+    // Migrate the legacy single last_mailbox key (scope\0mailbox) to per-account keys.
     let legacy_mailbox: Option<String> = conn
         .query_row(
             "SELECT value FROM finance_meta WHERE key='last_mailbox'",
@@ -267,19 +294,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .optional()
         .unwrap_or(None);
-    let scope: Option<String> = conn
-        .query_row("SELECT scope FROM finance_candidates LIMIT 1", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .unwrap_or(None);
-    if let (Some(value), Some(scope)) = (legacy_mailbox, scope) {
+    if let Some((scope, mailbox)) = legacy_mailbox.as_deref().and_then(|v| v.split_once('\0')) {
         let _ = conn.execute(
             "INSERT OR IGNORE INTO finance_meta(key,value) VALUES (?1,?2)",
-            params![format!("last_mailbox\0{scope}"), value],
+            params![format!("last_mailbox\0{scope}"), mailbox],
         );
         let _ = conn.execute("DELETE FROM finance_meta WHERE key='last_mailbox'", []);
     }
+
     // Rebuild older tables whose uniqueness excluded attachment_id so a single
     // message can carry multiple invoice candidates.
     let table_sql: Option<String> = conn

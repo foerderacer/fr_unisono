@@ -167,7 +167,6 @@ impl FinanceLedger {
                         Ok(true) => {
                             if self.promote_staged(scope, &item, &att.id, fields.structured) {
                                 promoted = true;
-                                retry_later = false;
                             }
                         }
                         Ok(false) => (),
@@ -189,7 +188,7 @@ impl FinanceLedger {
             }
         }
         // Messages staged on body clues alone must be checked even without a document.
-        if !promoted && !retry_later && !item.body.trim().is_empty() {
+        if !promoted && !item.body.trim().is_empty() {
             let (fields, document_text) =
                 document::from_email(&item.body, &item.sender, &item.subject);
             match should_promote(
@@ -202,7 +201,6 @@ impl FinanceLedger {
             ) {
                 Ok(true) => {
                     promoted = self.promote_staged(scope, &item, "", false);
-                    retry_later = false;
                 }
                 Err(()) => retry_later = true,
                 Ok(false) => (),
@@ -1187,17 +1185,18 @@ Gesamtbetrag: 119.00 EUR";
         );
         assert!(promoted);
         assert_eq!(ledger.mail_review("a").unwrap().candidates.len(), 1);
-        let done: i64 = ledger
+        let (done, next_try): (i64, Option<i64>) = ledger
             .conn
             .lock()
             .unwrap()
             .query_row(
-                "SELECT done FROM finance_mail_staging WHERE id='s1'",
+                "SELECT done,next_try FROM finance_mail_staging WHERE id='s1'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(done, 1);
+        assert_eq!(done, 0);
+        assert!(next_try.is_some());
     }
 
     #[test]
