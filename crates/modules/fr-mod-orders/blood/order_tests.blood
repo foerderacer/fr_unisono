@@ -1,0 +1,281 @@
+﻿/// Validation, date, status and lifecycle tests for the Bestellungen core.
+namespace bestell_core
+
+priv fn sample(json: str) -> Order fails { std.json.Bad } {
+    std.json.decode<Order>(json)?
+}
+
+priv fn reviewed_order() -> Order fails { std.json.Bad, Problem } {
+    let order = sample(r#"{"title":"Filament PLA","creator":"Ada","created_date":"2026-01-05"}"#)?
+    let approved = apply_transition(
+        move order,
+        "approve",
+        .Some("Bo"),
+        .Some("2026-01-06"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )?
+    approved
+}
+
+priv fn ordered_order() -> Order fails { std.json.Bad, Problem } {
+    let approved = reviewed_order()?
+    apply_transition(
+        move approved,
+        "mark_ordered",
+        .Some("Cam"),
+        .Some("2026-01-07"),
+        .None,
+        .Some("Online"),
+        .Some(4599),
+        .Some("DE89370400440532013000"),
+        .Some("Bestellung 42"),
+        .Some("RE-42"),
+        .Some("Shop GmbH"),
+        .None,
+        .None,
+    )?
+}
+
+priv fn paid_order() -> Order fails { std.json.Bad, Problem } {
+    let ordered = ordered_order()?
+    apply_transition(
+        move ordered,
+        "mark_paid",
+        .Some("Dee"),
+        .Some("2026-01-08"),
+        .None, .None, .None, .None, .None, .None, .None,
+        .Some("konto-1"),
+        .None,
+    )?
+}
+
+test "validation trims text, drops blank optionals and derives status" {
+    let order = sample(r#"{"title":"  Filament  ","creator":"  Ada ","note":"   ","resort_id":" r1 ","quantity":2.5,"estimated_cost_cents":4599}"#)?
+    let normalized = validate_order(move order)?
+    assert normalized.title == "Filament"
+    assert normalized.creator == .Some("Ada")
+    assert normalized.note is .None
+    assert normalized.resort_id == .Some("r1")
+    assert normalized.quantity == .Some(2.5)
+    assert normalized.status == OrderStatus.Open
+}
+
+test "validation rejects a blank or overlong title" {
+    let blank = sample(r#"{"title":"   "}"#)?
+    match (try validate_order(move blank)) {
+        .Ok(_) => assert false,
+        .Err(problem) => {
+            assert problem.code == "invalid_input"
+            assert problem.field == .Some("title")
+        },
+    }
+    let long_title = std.text.repeat("x", 501)
+    let long = sample("{\"title\":\"$long_title\"}")?
+    match (try validate_order(move long)) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("title"),
+    }
+}
+
+test "calendar dates accept leap days and reject impossible dates" {
+    assert is_valid_date("2024-02-29")
+    assert is_valid_date("2000-02-29")
+    assert is_valid_date("2026-12-31")
+    assert !is_valid_date("2026-02-29")
+    assert !is_valid_date("1900-02-29")
+    assert !is_valid_date("2026-13-01")
+    assert !is_valid_date("2026-04-31")
+    assert !is_valid_date("2026-1-01")
+    assert !is_valid_date("05.01.2026")
+    assert !is_valid_date("2026-01-0x")
+}
+
+test "validation rejects invalid dates, quantities and money bounds" {
+    let bad_date = sample(r#"{"title":"X","created_date":"2026-02-31"}"#)?
+    match (try validate_order(move bad_date)) {
+        .Ok(_) => assert false,
+        .Err(problem) => {
+            assert problem.code == "invalid_input"
+            assert problem.field == .Some("created_date")
+        },
+    }
+    let zero_quantity = sample(r#"{"title":"X","quantity":0}"#)?
+    match (try validate_order(move zero_quantity)) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("quantity"),
+    }
+    let negative_estimate = sample(r#"{"title":"X","estimated_cost_cents":-1}"#)?
+    match (try validate_order(move negative_estimate)) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("estimated_cost_cents"),
+    }
+    let huge_amount = sample(r#"{"title":"X","amount_cents":1000000000001}"#)?
+    match (try validate_order(move huge_amount)) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("amount_cents"),
+    }
+    let negative_amount = sample(r#"{"title":"X","amount_cents":-1250}"#)?
+    let ok = validate_order(move negative_amount)?
+    assert ok.amount_cents == .Some(-1250)
+}
+
+test "status precedence follows received, paid, ordered, approved, rejected, open" {
+    assert order_status(sample(r#"{"title":"X"}"#)?) == OrderStatus.Open
+    assert order_status(sample(r#"{"title":"X","rejected_date":"2026-01-02"}"#)?) == OrderStatus.Rejected
+    assert order_status(sample(r#"{"title":"X","approved_date":"2026-01-02"}"#)?) == OrderStatus.Approved
+    assert order_status(sample(r#"{"title":"X","approved_date":"2026-01-02","rejected_date":"2026-01-03"}"#)?) == OrderStatus.Approved
+    assert order_status(sample(r#"{"title":"X","ordered_date":"2026-01-03"}"#)?) == OrderStatus.Ordered
+    assert order_status(sample(r#"{"title":"X","ordered_date":"2026-01-03","paid_date":"2026-01-04"}"#)?) == OrderStatus.Paid
+    assert order_status(sample(r#"{"title":"X","paid_date":"2026-01-04","received_date":"2026-01-05"}"#)?) == OrderStatus.Received
+}
+
+test "approving an open order sets approver and date" {
+    let order = sample(r#"{"title":"Filament"}"#)?
+    let approved = apply_transition(
+        move order, "approve", .Some(" Bo "), .Some("2026-01-06"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )?
+    assert approved.status == OrderStatus.Approved
+    assert approved.approver == .Some("Bo")
+    assert approved.approved_date == .Some("2026-01-06")
+    match (try apply_transition(
+        move approved, "approve", .Some("Bo"), .Some("2026-01-07"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => {
+            assert problem.code == "invalid_transition"
+            assert problem.message.contains("approved")
+        },
+    }
+}
+
+test "approve and reject validate actor, date and reason" {
+    let order = sample(r#"{"title":"Filament"}"#)?
+    match (try apply_transition(
+        move order, "approve", .None, .Some("2026-01-06"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => {
+            assert problem.code == "invalid_input"
+            assert problem.field == .Some("actor")
+        },
+    }
+    let order2 = sample(r#"{"title":"Filament"}"#)?
+    match (try apply_transition(
+        move order2, "reject", .Some("Bo"), .Some("2026-01-06"),
+        .Some("   "), .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("reason"),
+    }
+    let order3 = sample(r#"{"title":"Filament"}"#)?
+    let rejected = apply_transition(
+        move order3, "reject", .Some("Bo"), .Some("2026-01-06"),
+        .Some("Duplicate"), .None, .None, .None, .None, .None, .None, .None, .None,
+    )?
+    assert rejected.status == OrderStatus.Rejected
+    assert rejected.approver == .Some("Bo")
+    assert rejected.rejected_date == .Some("2026-01-06")
+    assert rejected.rejection_reason == .Some("Duplicate")
+}
+
+test "rejecting a non-open order is refused" {
+    let approved = reviewed_order()?
+    match (try apply_transition(
+        move approved, "reject", .Some("Bo"), .Some("2026-01-07"),
+        .Some("Too late"), .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.code == "invalid_transition",
+    }
+}
+
+test "mark_ordered requires approval and records payment details" {
+    let open = sample(r#"{"title":"Filament"}"#)?
+    match (try apply_transition(
+        move open, "mark_ordered", .Some("Cam"), .Some("2026-01-07"),
+        .None, .Some("Online"), .Some(4599), .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.code == "invalid_transition",
+    }
+    let ordered = ordered_order()?
+    assert ordered.status == OrderStatus.Ordered
+    assert ordered.orderer == .Some("Cam")
+    assert ordered.ordered_date == .Some("2026-01-07")
+    assert ordered.order_type == .Some("Online")
+    assert ordered.amount_cents == .Some(4599)
+    assert ordered.iban == .Some("DE89370400440532013000")
+    assert ordered.payment_reference == .Some("Bestellung 42")
+    assert ordered.invoice_number == .Some("RE-42")
+    assert ordered.company_name == .Some("Shop GmbH")
+}
+
+test "mark_paid and mark_received enforce order of transitions" {
+    let ordered = ordered_order()?
+    match (try apply_transition(
+        move ordered, "mark_received", .Some("Dee"), .Some("2026-01-09"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .Some("Shelf A"),
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.code == "invalid_transition",
+    }
+    let paid = paid_order()?
+    assert paid.status == OrderStatus.Paid
+    assert paid.payer == .Some("Dee")
+    assert paid.paid_date == .Some("2026-01-08")
+    assert paid.account_id == .Some("konto-1")
+    match (try apply_transition(
+        move paid, "mark_paid", .Some("Dee"), .Some("2026-01-09"),
+        .None, .None, .None, .None, .None, .None, .None, .Some("konto-2"), .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.code == "invalid_transition",
+    }
+    let paid2 = paid_order()?
+    let received = apply_transition(
+        move paid2, "mark_received", .Some("Eve"), .Some("2026-01-09"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .Some("Shelf A"),
+    )?
+    assert received.status == OrderStatus.Received
+    assert received.recipient == .Some("Eve")
+    assert received.received_date == .Some("2026-01-09")
+    assert received.storage_location == .Some("Shelf A")
+}
+
+test "transitions reject invalid dates and unknown actions" {
+    let order = sample(r#"{"title":"Filament"}"#)?
+    match (try apply_transition(
+        move order, "approve", .Some("Bo"), .Some("2026-02-30"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => {
+            assert problem.code == "invalid_input"
+            assert problem.field == .Some("date")
+        },
+    }
+    let order2 = sample(r#"{"title":"Filament"}"#)?
+    match (try apply_transition(
+        move order2, "teleport", .Some("Bo"), .Some("2026-01-06"),
+        .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    )) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.code == "unknown_action",
+    }
+}
+
+test "standard order templates are validated and trimmed" {
+    let template = std.json.decode<StandardOrder>(r#"{"title":"  Cable ties ","link":" https://example.test/x ","quantity":10,"estimated_cost_cents":250}"#)?
+    let normalized = validate_template(move template)?
+    assert normalized.title == "Cable ties"
+    assert normalized.link == .Some("https://example.test/x")
+    let blank = std.json.decode<StandardOrder>(r#"{"title":"  "}"#)?
+    match (try validate_template(move blank)) {
+        .Ok(_) => assert false,
+        .Err(problem) => assert problem.field == .Some("title"),
+    }
+}
+

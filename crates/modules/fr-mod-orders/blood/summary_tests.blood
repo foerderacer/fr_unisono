@@ -1,0 +1,125 @@
+﻿/// Numbering, summary math and CSV export tests for the Bestellungen core.
+namespace bestell_core
+
+priv fn decode_order(json: str) -> Order fails { std.json.Bad } {
+    std.json.decode<Order>(json)?
+}
+
+test "next_number continues the highest numeric suffix and ignores non-numeric values" {
+    let empty: Vec<str> = []
+    assert next_number(empty) == "1"
+    let legacy: Vec<str> = ["A-3", "", "12a", " 7 "]
+    assert next_number(legacy) == "8"
+    let mixed: Vec<str> = ["1", "2", "10", "9"]
+    assert next_number(mixed) == "11"
+    let overflow: Vec<str> = ["99999999999999999999999999", "4"]
+    assert next_number(overflow) == "5"
+    let leading: Vec<str> = ["007"]
+    assert next_number(leading) == "8"
+}
+
+test "summarize counts statuses and aggregates resort and account budgets" {
+    let orders: Vec<Order> = [
+        decode_order(r#"{"title":"Open","resort_id":"r1","estimated_cost_cents":1000}"#)?,
+        decode_order(r#"{"title":"Approved","approved_date":"2026-01-02","resort_id":"r1","estimated_cost_cents":2000,"amount_cents":1500}"#)?,
+        decode_order(r#"{"title":"Ordered","approved_date":"2026-01-02","ordered_date":"2026-01-03","resort_id":"r1","amount_cents":3000}"#)?,
+        decode_order(r#"{"title":"Paid","approved_date":"2026-01-02","ordered_date":"2026-01-03","paid_date":"2026-01-04","resort_id":"r2","amount_cents":500,"account_id":"a1","estimated_cost_cents":700}"#)?,
+        decode_order(r#"{"title":"Received","approved_date":"2026-01-02","ordered_date":"2026-01-03","paid_date":"2026-01-04","received_date":"2026-01-05","resort_id":"r2","amount_cents":250,"account_id":"a1"}"#)?,
+        decode_order(r#"{"title":"Rejected","rejected_date":"2026-01-02","rejection_reason":"No"}"#)?,
+    ]
+    let resorts: Vec<ResortInput> = [
+        ResortInput { id: "r1", name: "Werkstatt", budget_cents: 5000 },
+        ResortInput { id: "r2", name: "Vela", budget_cents: 1000 },
+    ]
+    let accounts: Vec<AccountInput> = [
+        AccountInput { id: "a1", name: "F&E Konto", balance_cents: 3000 },
+    ]
+    let summary = summarize(orders, resorts, accounts)
+    assert summary.counts.open == 1
+    assert summary.counts.approved == 1
+    assert summary.counts.rejected == 1
+    assert summary.counts.ordered == 1
+    assert summary.counts.paid == 1
+    assert summary.counts.received == 1
+    assert summary.counts.total == 6
+    assert summary.total_estimated_cost_cents == 3700
+    assert summary.total_actual_amount_cents == 5250
+    assert summary.resorts.len() == 2
+    let r1 = summary.resorts[0]
+    assert r1.id == "r1"
+    assert r1.spent_cents == 4500
+    assert r1.projected_cents == 3000
+    assert r1.remaining_cents == 500
+    assert r1.projected_remaining_cents == 2000
+    let r2 = summary.resorts[1]
+    assert r2.spent_cents == 750
+    assert r2.projected_cents == 700
+    assert r2.remaining_cents == 250
+    assert r2.projected_remaining_cents == 300
+    assert summary.accounts.len() == 1
+    let a1 = summary.accounts[0]
+    assert a1.balance_cents == 3000
+    assert a1.spent_cents == 750
+    assert a1.available_cents == 2250
+}
+
+test "summarize handles empty and unassigned data" {
+    let no_orders: Vec<Order> = []
+    let no_resorts: Vec<ResortInput> = []
+    let no_accounts: Vec<AccountInput> = []
+    let summary = summarize(no_orders, no_resorts, no_accounts)
+    assert summary.counts.total == 0
+    assert summary.total_estimated_cost_cents == 0
+    assert summary.total_actual_amount_cents == 0
+    let unassigned: Vec<Order> = [decode_order(r#"{"title":"Misc","estimated_cost_cents":99,"amount_cents":50}"#)?]
+    let resorts: Vec<ResortInput> = [ResortInput { id: "r1", name: "Werkstatt", budget_cents: 0 }]
+    let accounts: Vec<AccountInput> = []
+    let summary2 = summarize(unassigned, resorts, accounts)
+    assert summary2.resorts[0].spent_cents == 0
+    assert summary2.resorts[0].projected_cents == 0
+    assert summary2.counts.open == 1
+    assert summary2.total_actual_amount_cents == 50
+}
+
+test "format_cents renders exact signed decimals" {
+    assert format_cents(0) == "0.00"
+    assert format_cents(5) == "0.05"
+    assert format_cents(45000) == "450.00"
+    assert format_cents(-1250) == "-12.50"
+    assert format_cents(-5) == "-0.05"
+}
+
+test "csv_escape quotes fields and neutralizes spreadsheet formulas" {
+    assert csv_escape("plain") == "\"plain\""
+    assert csv_escape("he said \"hi\"") == "\"he said \"\"hi\"\"\""
+    assert csv_escape("=HYPERLINK(\"http://evil\")") == "\"'=HYPERLINK(\"\"http://evil\"\")\""
+    assert csv_escape("  +SUM(A1:A2)") == "\"'  +SUM(A1:A2)\""
+    assert csv_escape("-1+2") == "\"'-1+2\""
+    assert csv_escape("@cmd") == "\"'@cmd\""
+    assert csv_escape("safe - text") == "\"safe - text\""
+}
+
+test "export_csv writes RFC 4180 rows with CRLF and derived status" {
+    let orders: Vec<Order> = [
+        decode_order(r#"{"title":"=SUM(A1)","number":"7","resort_name":"Werkstatt","estimated_cost_cents":12345,"quantity":2.5,"created_date":"2026-01-05","approved_date":"2026-01-06"}"#)?,
+        decode_order(r#"{"title":"He said \"hi\", ok","number":"8","amount_cents":-1250,"paid_date":"2026-01-09","account_name":"F&E Konto"}"#)?,
+    ]
+    let csv = export_csv(orders)
+    assert csv.starts_with("Number,Created,Creator,Title,")
+    assert csv.ends_with("\r\n")
+    let normalised = csv.replace("\r\n", "\n")
+    let lines = normalised.lines()
+    assert lines.len() == 3
+    assert lines[1].contains("\"'=SUM(A1)\"")
+    assert lines[1].contains("\"123.45\"")
+    assert lines[1].contains("\"2.50\"")
+    assert lines[1].contains("\"Werkstatt\"")
+    assert lines[1].ends_with("\"Approved\"")
+    assert lines[2].contains("\"He said \"\"hi\"\", ok\"")
+    assert lines[2].contains("\"'-12.50\"")
+    assert lines[2].contains("\"F&E Konto\"")
+    assert lines[2].ends_with("\"Paid\"")
+}
+
+
+

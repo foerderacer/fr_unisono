@@ -10,6 +10,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  blood-core:
+    name: Blood Core Check & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/modules/fr-mod-orders/blood
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood tests (VM engine)
+        run: blood test --engine vm
+
   rust-quality:
     name: Rust Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

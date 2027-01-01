@@ -1,0 +1,5 @@
+# Blood sources require LF line endings (the toolchain rejects CRLF in some tools).
+*.blood text eol=lf
+
+# Keep generated/fetched Blood artifacts out of the repository.
+.blood/
