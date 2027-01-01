@@ -1,0 +1,193 @@
+/// Order numbering, dashboard/budget aggregation and CSV export.
+namespace bestell_core
+
+fn parse_number(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_digit_byte(b) { return .None }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Returns `max(numeric numbers) + 1`, or `"1"` when no numeric number exists.
+pub fn next_number(numbers: [str]) -> str {
+    let max = 0u64
+    let found = false
+    for raw in numbers {
+        let trimmed = raw.trim()
+        if parse_number(trimmed) is .Some(value) {
+            if !found || value > max { max = value }
+            found = true
+        }
+    }
+    if !found || max == std.u64.MAX { return "1" }
+    let out = std.text.Builder.new()
+    out.push_u64(max + 1)
+    out.finish()
+}
+
+/// Aggregates status counts, resort budgets and account balances.
+pub fn summarize(orders: [Order], resorts: [ResortInput], accounts: [AccountInput]) -> Summary {
+    let counts = StatusCounts {}
+    let total_estimated = 0i64
+    let total_actual = 0i64
+    for order in orders {
+        counts.total += 1
+        match order_status(order) {
+            OrderStatus.Open => { counts.open += 1 },
+            OrderStatus.Approved => { counts.approved += 1 },
+            OrderStatus.Rejected => { counts.rejected += 1 },
+            OrderStatus.Ordered => { counts.ordered += 1 },
+            OrderStatus.Paid => { counts.paid += 1 },
+            OrderStatus.Received => { counts.received += 1 },
+        }
+        if order.estimated_cost_cents is .Some(cents) { total_estimated += cents }
+        if order.amount_cents is .Some(cents) { total_actual += cents }
+    }
+
+    let resort_summaries: Vec<ResortSummary> = []
+    for resort in resorts {
+        let spent = 0i64
+        let projected = 0i64
+        for order in orders {
+            if order.resort_id is .Some(order_resort) && order_resort == resort.id {
+                if order.amount_cents is .Some(cents) { spent += cents }
+                if order.estimated_cost_cents is .Some(cents) { projected += cents }
+            }
+        }
+        resort_summaries.push(ResortSummary {
+            id: resort.id.clone(),
+            name: resort.name.clone(),
+            budget_cents: resort.budget_cents,
+            spent_cents: spent,
+            projected_cents: projected,
+            remaining_cents: resort.budget_cents - spent,
+            projected_remaining_cents: resort.budget_cents - projected,
+        })
+    }
+
+    let account_summaries: Vec<AccountSummary> = []
+    for account in accounts {
+        let spent = 0i64
+        for order in orders {
+            if order.account_id is .Some(order_account) && order_account == account.id {
+                if order.amount_cents is .Some(cents) { spent += cents }
+            }
+        }
+        account_summaries.push(AccountSummary {
+            id: account.id.clone(),
+            name: account.name.clone(),
+            balance_cents: account.balance_cents,
+            spent_cents: spent,
+            available_cents: account.balance_cents - spent,
+        })
+    }
+
+    Summary {
+        counts,
+        resorts: resort_summaries,
+        accounts: account_summaries,
+        total_estimated_cost_cents: total_estimated,
+        total_actual_amount_cents: total_actual,
+    }
+}
+
+/// Formats signed integer cents as an exact decimal string (`1234` -> `"12.34"`).
+pub fn format_cents(cents: i64) -> str {
+    let negative = cents < 0
+    let magnitude: u64 = if negative { (0i64 - cents).to_u64() } else { cents.to_u64() }
+    let out = std.text.Builder.new()
+    if negative { out.push_str("-") }
+    out.push_u64(magnitude / 100)
+    out.push_str(".")
+    let fraction = magnitude % 100
+    if fraction < 10 { out.push_str("0") }
+    out.push_u64(fraction)
+    out.finish()
+}
+
+fn opt_text(value: Option<str>) -> str {
+    if value is .Some(raw) { raw.clone() } else { "" }
+}
+
+fn opt_cents(value: Option<i64>) -> str {
+    if value is .Some(cents) { format_cents(cents) } else { "" }
+}
+
+fn opt_quantity(value: Option<f64>) -> str {
+    if value is .Some(quantity) { std.text.fmt_f64_fixed(quantity, 2) } else { "" }
+}
+
+fn opt_resort_name(order: Order) -> str {
+    if order.resort_name is .Some(name) { return name.clone() }
+    opt_text(order.resort_id)
+}
+
+fn opt_account_name(order: Order) -> str {
+    if order.account_name is .Some(name) { return name.clone() }
+    opt_text(order.account_id)
+}
+
+/// RFC 4180 field with quotes doubled and spreadsheet formula-injection neutralized.
+pub fn csv_escape(raw: str) -> str {
+    let trimmed = raw.trim_start()
+    let dangerous = if trimmed.len() > 0 {
+        let first = trimmed.byte(0)
+        first == '=' || first == '+' || first == '-' || first == '@'
+    } else {
+        false
+    }
+    let out = std.text.Builder.new()
+    out.push_str("\"")
+    if dangerous { out.push_str("'") }
+    out.push_str(raw.replace("\"", "\"\""))
+    out.push_str("\"")
+    out.finish()
+}
+
+/// Exports all orders as RFC 4180 CSV with CRLF line endings.
+pub fn export_csv(orders: [Order]) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("Number,Created,Creator,Title,Quantity,Link,Description,EstimatedCost,Resort,ApprovedDate,Approver,Note,OrderedDate,Orderer,OrderType,InvoiceReceived,PaidDate,Payer,Amount,Account,ReceivedDate,Recipient,StorageLocation,RejectedDate,RejectionReason,IBAN,PaymentReference,InvoiceNumber,Company,Status\r\n")
+    for order in orders {
+        let fields: Vec<str> = []
+        fields.push(csv_escape(opt_text(order.number)))
+        fields.push(csv_escape(opt_text(order.created_date)))
+        fields.push(csv_escape(opt_text(order.creator)))
+        fields.push(csv_escape(order.title))
+        fields.push(csv_escape(opt_quantity(order.quantity)))
+        fields.push(csv_escape(opt_text(order.link)))
+        fields.push(csv_escape(opt_text(order.description)))
+        fields.push(csv_escape(opt_cents(order.estimated_cost_cents)))
+        fields.push(csv_escape(opt_resort_name(order)))
+        fields.push(csv_escape(opt_text(order.approved_date)))
+        fields.push(csv_escape(opt_text(order.approver)))
+        fields.push(csv_escape(opt_text(order.note)))
+        fields.push(csv_escape(opt_text(order.ordered_date)))
+        fields.push(csv_escape(opt_text(order.orderer)))
+        fields.push(csv_escape(opt_text(order.order_type)))
+        fields.push(csv_escape(opt_text(order.invoice_received)))
+        fields.push(csv_escape(opt_text(order.paid_date)))
+        fields.push(csv_escape(opt_text(order.payer)))
+        fields.push(csv_escape(opt_cents(order.amount_cents)))
+        fields.push(csv_escape(opt_account_name(order)))
+        fields.push(csv_escape(opt_text(order.received_date)))
+        fields.push(csv_escape(opt_text(order.recipient)))
+        fields.push(csv_escape(opt_text(order.storage_location)))
+        fields.push(csv_escape(opt_text(order.rejected_date)))
+        fields.push(csv_escape(opt_text(order.rejection_reason)))
+        fields.push(csv_escape(opt_text(order.iban)))
+        fields.push(csv_escape(opt_text(order.payment_reference)))
+        fields.push(csv_escape(opt_text(order.invoice_number)))
+        fields.push(csv_escape(opt_text(order.company_name)))
+        fields.push(csv_escape(status_label(order_status(order))))
+        out.push_str(std.text.join(fields, ","))
+        out.push_str("\r\n")
+    }
+    out.finish()
+}

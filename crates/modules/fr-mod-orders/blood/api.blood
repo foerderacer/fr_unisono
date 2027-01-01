@@ -1,0 +1,176 @@
+﻿/// JSON request dispatch and the C ABI exported to the Rust adapter.
+namespace bestell_core
+
+@derive(std.Json)
+pub struct OpHeader {
+    pub op: str,
+}
+
+@derive(std.Json)
+pub struct ValidateOrderRequest {
+    pub order: Order,
+}
+
+@derive(std.Json)
+pub struct ValidateTemplateRequest {
+    pub template: StandardOrder,
+}
+
+@derive(std.Json)
+pub struct NextNumberRequest {
+    pub numbers: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct TransitionRequest {
+    pub order: Order,
+    pub action: str,
+    pub actor: Option<str> = .None,
+    pub date: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub order_type: Option<str> = .None,
+    pub amount_cents: Option<i64> = .None,
+    pub iban: Option<str> = .None,
+    pub payment_reference: Option<str> = .None,
+    pub invoice_number: Option<str> = .None,
+    pub company_name: Option<str> = .None,
+    pub account_id: Option<str> = .None,
+    pub storage_location: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SummarizeRequest {
+    pub orders: Vec<Order>,
+    pub resorts: Vec<ResortInput>,
+    pub accounts: Vec<AccountInput>,
+}
+
+@derive(std.Json)
+pub struct ExportCsvRequest {
+    pub orders: Vec<Order>,
+}
+
+fn error_response(move problem: Problem) -> Response {
+    Response { ok: false, error: .Some(problem) }
+}
+
+fn request_error(message: str) -> Response {
+    error_response(Problem { code: "invalid_request", message: message.clone(), field: .None })
+}
+
+fn unknown_op(op: str) -> Response {
+    error_response(Problem {
+        code: "unknown_op",
+        message: "Unknown operation '$op'.",
+        field: .Some("op"),
+    })
+}
+
+/// Dispatches one JSON request to the matching domain operation.
+pub fn dispatch(request_json: str) -> Response {
+    let header = match (try std.json.decode<OpHeader>(request_json)) {
+        .Ok(header) => header,
+        .Err(std.json.Bad { .. }) => return request_error("The request must be a JSON object with an 'op' field."),
+    }
+
+    if header.op == "validate_order" {
+        let request = match (try std.json.decode<ValidateOrderRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The order payload could not be read."),
+        }
+        return match (try validate_order(move request.order)) {
+            .Ok(order) => Response { ok: true, order: .Some(order) },
+            .Err(problem) => error_response(move problem),
+        }
+    }
+
+    if header.op == "validate_template" {
+        let request = match (try std.json.decode<ValidateTemplateRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The standard order payload could not be read."),
+        }
+        return match (try validate_template(move request.template)) {
+            .Ok(template) => Response { ok: true, template: .Some(template) },
+            .Err(problem) => error_response(move problem),
+        }
+    }
+
+    if header.op == "next_number" {
+        let request = match (try std.json.decode<NextNumberRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The order numbers could not be read."),
+        }
+        return Response { ok: true, number: .Some(next_number(request.numbers)) }
+    }
+
+    if header.op == "transition" {
+        let request = match (try std.json.decode<TransitionRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The order transition payload could not be read."),
+        }
+        return match (try apply_transition(
+            move request.order,
+            request.action,
+            request.actor,
+            request.date,
+            request.reason,
+            request.order_type,
+            request.amount_cents,
+            request.iban,
+            request.payment_reference,
+            request.invoice_number,
+            request.company_name,
+            request.account_id,
+            request.storage_location,
+        )) {
+            .Ok(order) => Response { ok: true, order: .Some(order) },
+            .Err(problem) => error_response(move problem),
+        }
+    }
+
+    if header.op == "summarize" {
+        let request = match (try std.json.decode<SummarizeRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The summary payload could not be read."),
+        }
+        let summary = summarize(request.orders, request.resorts, request.accounts)
+        return Response { ok: true, summary: .Some(summary) }
+    }
+
+    if header.op == "export_csv" {
+        let request = match (try std.json.decode<ExportCsvRequest>(request_json)) {
+            .Ok(request) => request,
+            .Err(std.json.Bad { .. }) => return request_error("The CSV export payload could not be read."),
+        }
+        return Response { ok: true, csv: .Some(export_csv(request.orders)) }
+    }
+
+    unknown_op(header.op)
+}
+
+/// Writes `payload` into `out` (truncating if needed) and returns the full byte length needed.
+pub fn write_response(payload: str, mut out: [u8]) -> u64 {
+    let bytes = std.bytes.of_str(payload)
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    bytes.len()
+}
+
+/// ABI version of the exported `bestell_*` functions.
+@export("bestell_abi_version")
+pub fn abi_version() -> u64 { 1 }
+
+/// Two-pass C ABI entry point: pass an empty `out` buffer to learn the response size.
+@export("bestell_call")
+pub fn call(request: [u8], mut out: [u8]) -> u64 {
+    let text = match (try std.text.from_utf8_slice(request)) {
+        .Ok(text) => text,
+        .Err(std.Malformed { .. }) => {
+            let response = request_error("The request is not valid UTF-8.")
+            return write_response(std.json.encode(response), mut out)
+        },
+    }
+    let response = dispatch(text)
+    write_response(std.json.encode(response), mut out)
+}
+
+

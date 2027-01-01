@@ -1,0 +1,321 @@
+﻿/// Order validation, status derivation and lifecycle transitions.
+namespace bestell_core
+
+/// Builds a structured `invalid_input` problem for the API envelope.
+pub fn invalid(message: str, field: str) -> Problem {
+    Problem { code: "invalid_input", message: message.clone(), field: .Some(field.clone()) }
+}
+
+/// Builds a structured `invalid_transition` problem for the API envelope.
+pub fn invalid_transition(message: str) -> Problem {
+    Problem { code: "invalid_transition", message: message.clone(), field: .Some("status") }
+}
+
+/// Trims an optional string and maps blank values to `None`.
+pub fn clean_opt(value: Option<str>) -> Option<str> {
+    if value is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+    } else {
+        .None
+    }
+}
+
+/// Reads a non-empty trimmed optional string into an owned value.
+pub fn non_empty(value: Option<str>, field: str, label: str) -> Option<str> fails { Problem } {
+    if value is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail invalid("$label is required.", field)
+        }
+        if trimmed.len() > MAX_LONG_BYTES {
+            fail invalid("$label must be $MAX_LONG_BYTES characters or fewer.", field)
+        }
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+/// Returns the trimmed optional value or `None`, enforcing a byte ceiling.
+pub fn bounded_opt(value: Option<str>, max_bytes: u64, field: str, label: str) -> Option<str> fails { Problem } {
+    let cleaned = clean_opt(value)
+    if cleaned is .Some(text) && text.len() > max_bytes {
+        fail invalid("$label must be $max_bytes characters or fewer.", field)
+    }
+    cleaned
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn fixed_digits(text: str, start: u64, count: u64) -> u64 {
+    let value = 0u64
+    for i in start..start + count {
+        let d = (text.byte(i) - '0').to_u64()
+        value = value * 10 + d
+    }
+    value
+}
+
+fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// True for a valid Gregorian calendar date in `YYYY-MM-DD` form.
+pub fn is_valid_date(text: str) -> bool {
+    if text.len() != 10 { return false }
+    if !is_digit_byte(text.byte(0)) || !is_digit_byte(text.byte(1)) || !is_digit_byte(text.byte(2)) || !is_digit_byte(text.byte(3)) { return false }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return false }
+    if !is_digit_byte(text.byte(5)) || !is_digit_byte(text.byte(6)) { return false }
+    if !is_digit_byte(text.byte(8)) || !is_digit_byte(text.byte(9)) { return false }
+    let year = fixed_digits(text, 0, 4)
+    let month = fixed_digits(text, 5, 2)
+    let day = fixed_digits(text, 8, 2)
+    if year < 1 || month < 1 || month > 12 || day < 1 { return false }
+    day <= days_in_month(year, month)
+}
+
+fn check_date(value: Option<str>, field: str, label: str) fails { Problem } {
+    if value is .Some(text) && !is_valid_date(text) {
+        fail invalid("$label must be a valid date in YYYY-MM-DD format.", field)
+    }
+}
+
+fn check_max_bytes(value: Option<str>, max_bytes: u64, field: str, label: str) fails { Problem } {
+    if value is .Some(text) && text.len() > max_bytes {
+        fail invalid("$label must be $max_bytes characters or fewer.", field)
+    }
+}
+
+fn check_quantity(value: Option<f64>, field: str) fails { Problem } {
+    if value is .Some(quantity) {
+        if !(quantity > 0.0) || quantity > MAX_QUANTITY {
+            fail invalid("Quantity must be greater than 0 and at most $MAX_QUANTITY.", field)
+        }
+    }
+}
+
+fn check_estimated_cost(value: Option<i64>, field: str) fails { Problem } {
+    if value is .Some(cents) {
+        if cents < 0 || cents > MAX_ABS_CENTS {
+            fail invalid("Estimated cost must be between 0 and $MAX_ABS_CENTS cents.", field)
+        }
+    }
+}
+
+fn check_amount(value: Option<i64>, field: str) fails { Problem } {
+    if value is .Some(cents) {
+        if cents > MAX_ABS_CENTS || cents < -MAX_ABS_CENTS {
+            fail invalid("Amount is outside the supported range.", field)
+        }
+    }
+}
+
+/// Derived status matching the Finance_Programm client precedence:
+/// Received > Paid > Ordered > Approved > Rejected > Open.
+pub fn order_status(order: Order) -> OrderStatus {
+    if order.received_date is .Some(_) { return OrderStatus.Received }
+    if order.paid_date is .Some(_) { return OrderStatus.Paid }
+    if order.ordered_date is .Some(_) { return OrderStatus.Ordered }
+    if order.approved_date is .Some(_) { return OrderStatus.Approved }
+    if order.rejected_date is .Some(_) { return OrderStatus.Rejected }
+    OrderStatus.Open
+}
+
+/// Trims and validates an order, returning the normalized record with a refreshed status.
+pub fn validate_order(move order: Order) -> Order fails { Problem } {
+    let cleaned_title = order.title.trim()
+    if cleaned_title.is_empty() {
+        fail invalid("Title is required.", "title")
+    }
+    if cleaned_title.len() > MAX_TITLE_BYTES {
+        fail invalid("Title must be $MAX_TITLE_BYTES characters or fewer.", "title")
+    }
+    order.title = cleaned_title
+
+    order.number = bounded_opt(order.number, 64, "number", "Order number")?
+    order.legacy_number = bounded_opt(order.legacy_number, 64, "legacy_number", "Legacy number")?
+    order.created_date = clean_opt(order.created_date)
+    order.creator = bounded_opt(order.creator, MAX_SHORT_BYTES, "creator", "Creator")?
+    order.link = bounded_opt(order.link, 2000, "link", "Link")?
+    order.description = bounded_opt(order.description, MAX_LONG_BYTES, "description", "Description")?
+    order.resort_id = bounded_opt(order.resort_id, 128, "resort_id", "Resort")?
+    order.resort_name = bounded_opt(order.resort_name, MAX_SHORT_BYTES, "resort_name", "Resort name")?
+    order.approved_date = clean_opt(order.approved_date)
+    order.approver = bounded_opt(order.approver, MAX_SHORT_BYTES, "approver", "Approver")?
+    order.note = bounded_opt(order.note, MAX_LONG_BYTES, "note", "Note")?
+    order.ordered_date = clean_opt(order.ordered_date)
+    order.orderer = bounded_opt(order.orderer, MAX_SHORT_BYTES, "orderer", "Orderer")?
+    order.order_type = bounded_opt(order.order_type, MAX_SHORT_BYTES, "order_type", "Order type")?
+    order.invoice_received = clean_opt(order.invoice_received)
+    order.paid_date = clean_opt(order.paid_date)
+    order.payer = bounded_opt(order.payer, MAX_SHORT_BYTES, "payer", "Payer")?
+    order.account_id = bounded_opt(order.account_id, 128, "account_id", "Account")?
+    order.account_name = bounded_opt(order.account_name, MAX_SHORT_BYTES, "account_name", "Account name")?
+    order.received_date = clean_opt(order.received_date)
+    order.recipient = bounded_opt(order.recipient, MAX_SHORT_BYTES, "recipient", "Recipient")?
+    order.storage_location = bounded_opt(order.storage_location, MAX_SHORT_BYTES, "storage_location", "Storage location")?
+    order.rejected_date = clean_opt(order.rejected_date)
+    order.rejection_reason = bounded_opt(order.rejection_reason, MAX_LONG_BYTES, "rejection_reason", "Rejection reason")?
+    order.iban = bounded_opt(order.iban, 64, "iban", "IBAN")?
+    order.payment_reference = bounded_opt(order.payment_reference, MAX_SHORT_BYTES, "payment_reference", "Payment reference")?
+    order.invoice_number = bounded_opt(order.invoice_number, 128, "invoice_number", "Invoice number")?
+    order.company_name = bounded_opt(order.company_name, MAX_SHORT_BYTES, "company_name", "Company name")?
+
+    check_date(order.created_date, "created_date", "Created date")?
+    check_date(order.approved_date, "approved_date", "Approved date")?
+    check_date(order.ordered_date, "ordered_date", "Ordered date")?
+    check_date(order.invoice_received, "invoice_received", "Invoice received date")?
+    check_date(order.paid_date, "paid_date", "Paid date")?
+    check_date(order.received_date, "received_date", "Received date")?
+    check_date(order.rejected_date, "rejected_date", "Rejected date")?
+
+    check_quantity(order.quantity, "quantity")?
+    check_estimated_cost(order.estimated_cost_cents, "estimated_cost_cents")?
+    check_amount(order.amount_cents, "amount_cents")?
+
+    order.status = order_status(order)
+    order
+}
+
+/// Validates and normalizes a reusable standard-order template.
+pub fn validate_template(move template: StandardOrder) -> StandardOrder fails { Problem } {
+    let cleaned_title = template.title.trim()
+    if cleaned_title.is_empty() {
+        fail invalid("Title is required.", "title")
+    }
+    if cleaned_title.len() > MAX_TITLE_BYTES {
+        fail invalid("Title must be $MAX_TITLE_BYTES characters or fewer.", "title")
+    }
+    template.title = cleaned_title
+    template.link = bounded_opt(template.link, 2000, "link", "Link")?
+    template.description = bounded_opt(template.description, MAX_LONG_BYTES, "description", "Description")?
+    template.resort_id = bounded_opt(template.resort_id, 128, "resort_id", "Resort")?
+    template.order_type = bounded_opt(template.order_type, MAX_SHORT_BYTES, "order_type", "Order type")?
+    check_quantity(template.quantity, "quantity")?
+    check_estimated_cost(template.estimated_cost_cents, "estimated_cost_cents")?
+    template
+}
+
+fn required_actor(actor: Option<str>, field: str, label: str) -> str fails { Problem } {
+    let cleaned = non_empty(actor, field, label)?
+    match cleaned {
+        .Some(value) => value,
+        .None => fail invalid("$label is required.", field),
+    }
+}
+
+fn required_date(date: Option<str>, field: str, label: str) -> str fails { Problem } {
+    let cleaned = clean_opt(date)
+    match cleaned {
+        .Some(value) => {
+            if !is_valid_date(value) {
+                fail invalid("$label must be a valid date in YYYY-MM-DD format.", field)
+            }
+            value
+        },
+        .None => fail invalid("$label is required.", field),
+    }
+}
+
+fn require_status(order: Order, expected: OrderStatus, action: str) fails { Problem } {
+    let current = order_status(order)
+    if current != expected {
+        fail invalid_transition("This order cannot be ${action} while it is ${status_name(current)}.")
+    }
+}
+
+/// Lower-case status word used inside transition error messages.
+pub fn status_name(status: OrderStatus) -> str {
+    match status {
+        OrderStatus.Open => "open",
+        OrderStatus.Approved => "approved",
+        OrderStatus.Rejected => "rejected",
+        OrderStatus.Ordered => "ordered",
+        OrderStatus.Paid => "paid",
+        OrderStatus.Received => "received",
+    }
+}
+
+/// Display label for a derived status (used by CSV exports and summaries).
+pub fn status_label(status: OrderStatus) -> str {
+    match status {
+        OrderStatus.Open => "Open",
+        OrderStatus.Approved => "Approved",
+        OrderStatus.Rejected => "Rejected",
+        OrderStatus.Ordered => "Ordered",
+        OrderStatus.Paid => "Paid",
+        OrderStatus.Received => "Received",
+    }
+}
+
+/// Applies one lifecycle action to an order and returns the updated record.
+pub fn apply_transition(
+    move order: Order,
+    action: str,
+    actor: Option<str>,
+    date: Option<str>,
+    reason: Option<str>,
+    order_type: Option<str>,
+    amount_cents: Option<i64>,
+    iban: Option<str>,
+    payment_reference: Option<str>,
+    invoice_number: Option<str>,
+    company_name: Option<str>,
+    account_id: Option<str>,
+    storage_location: Option<str>,
+) -> Order fails { Problem } {
+    if action == "approve" {
+        require_status(order, OrderStatus.Open, "approved")?
+        order.approver = .Some(required_actor(actor, "actor", "Approver")?)
+        order.approved_date = .Some(required_date(date, "date", "Approval date")?)
+    } else if action == "reject" {
+        require_status(order, OrderStatus.Open, "rejected")?
+        let rejector = required_actor(actor, "actor", "Reviewer")?
+        let cleaned_reason = non_empty(reason, "reason", "Rejection reason")?
+        order.approver = .Some(rejector)
+        order.rejected_date = .Some(required_date(date, "date", "Rejection date")?)
+        order.rejection_reason = cleaned_reason
+    } else if action == "mark_ordered" {
+        require_status(order, OrderStatus.Approved, "marked as ordered")?
+        order.orderer = .Some(required_actor(actor, "actor", "Orderer")?)
+        order.ordered_date = .Some(required_date(date, "date", "Order date")?)
+        order.order_type = bounded_opt(order_type, MAX_SHORT_BYTES, "order_type", "Order type")?
+        check_amount(amount_cents, "amount_cents")?
+        order.amount_cents = amount_cents
+        order.iban = bounded_opt(iban, 64, "iban", "IBAN")?
+        order.payment_reference = bounded_opt(payment_reference, MAX_SHORT_BYTES, "payment_reference", "Payment reference")?
+        order.invoice_number = bounded_opt(invoice_number, 128, "invoice_number", "Invoice number")?
+        order.company_name = bounded_opt(company_name, MAX_SHORT_BYTES, "company_name", "Company name")?
+    } else if action == "mark_paid" {
+        require_status(order, OrderStatus.Ordered, "marked as paid")?
+        order.payer = .Some(required_actor(actor, "actor", "Payer")?)
+        order.paid_date = .Some(required_date(date, "date", "Payment date")?)
+        order.account_id = bounded_opt(account_id, 128, "account_id", "Account")?
+    } else if action == "mark_received" {
+        require_status(order, OrderStatus.Paid, "marked as received")?
+        order.recipient = .Some(required_actor(actor, "actor", "Recipient")?)
+        order.received_date = .Some(required_date(date, "date", "Received date")?)
+        order.storage_location = bounded_opt(storage_location, MAX_SHORT_BYTES, "storage_location", "Storage location")?
+    } else {
+        fail Problem {
+            code: "unknown_action",
+            message: "Unknown order action '$action'.",
+            field: .Some("action"),
+        }
+    }
+    order.status = order_status(order)
+    order
+}
+

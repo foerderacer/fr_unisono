@@ -1,0 +1,10 @@
+/// Pure-Blood domain core for FR Unisono's Bestellungen (Orders) module.
+///
+/// No host capabilities, no FFI, no unsafe: validation, order lifecycle, numbering,
+/// resort/account budget math, CSV export and the JSON dispatch used by the C ABI.
+Package {
+    name: "bestell_core"
+    caps: []
+    ffi: Ffi { symbols: ["bestell_*"] }
+    toolchain: "0.0.30"
+}

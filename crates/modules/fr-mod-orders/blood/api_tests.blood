@@ -1,0 +1,93 @@
+/// JSON dispatch and C ABI tests for the Bestellungen core.
+namespace bestell_core
+
+test "dispatch returns ok envelopes for each operation" {
+    let validated = dispatch(r#"{"op":"validate_order","order":{"title":"  Filament  "}}"#)
+    assert validated.ok
+    let .Some(order) = validated.order else { assert false; return }
+    assert order.title == "Filament"
+
+    let number = dispatch(r#"{"op":"next_number","numbers":["1","4"]}"#)
+    assert number.ok && number.number == .Some("5")
+
+    let template = dispatch(r#"{"op":"validate_template","template":{"title":"  Tape "}}"#)
+    assert template.ok
+    let .Some(t) = template.template else { assert false; return }
+    assert t.title == "Tape"
+
+    let transitioned = dispatch(r#"{"op":"transition","order":{"title":"Filament"},"action":"approve","actor":"Bo","date":"2026-01-06"}"#)
+    assert transitioned.ok
+    let .Some(approved) = transitioned.order else { assert false; return }
+    assert approved.status == OrderStatus.Approved
+    assert approved.approver == .Some("Bo")
+
+    let summary = dispatch(r#"{"op":"summarize","orders":[{"title":"A"}],"resorts":[],"accounts":[]}"#)
+    assert summary.ok
+    let .Some(value) = summary.summary else { assert false; return }
+    assert value.counts.open == 1
+
+    let csv = dispatch(r#"{"op":"export_csv","orders":[{"title":"A"}]}"#)
+    assert csv.ok
+    let .Some(text) = csv.csv else { assert false; return }
+    assert text.contains("\"A\"")
+}
+
+test "dispatch maps malformed and unknown requests to structured errors" {
+    let bad_json = dispatch("not json")
+    assert !bad_json.ok
+    let .Some(problem) = bad_json.error else { assert false; return }
+    assert problem.code == "invalid_request"
+
+    let missing_op = dispatch(r#"{"orders":[]}"#)
+    assert !missing_op.ok
+    let .Some(problem2) = missing_op.error else { assert false; return }
+    assert problem2.code == "invalid_request"
+
+    let unknown = dispatch(r#"{"op":"teleport"}"#)
+    assert !unknown.ok
+    let .Some(problem3) = unknown.error else { assert false; return }
+    assert problem3.code == "unknown_op"
+
+    let bad_order = dispatch(r#"{"op":"validate_order","order":{"title":""}}"#)
+    assert !bad_order.ok
+    let .Some(problem4) = bad_order.error else { assert false; return }
+    assert problem4.code == "invalid_input"
+    assert problem4.field == .Some("title")
+
+    let bad_transition = dispatch(r#"{"op":"transition","order":{"title":"A"},"action":"mark_paid","actor":"Dee","date":"2026-01-06"}"#)
+    assert !bad_transition.ok
+    let .Some(problem5) = bad_transition.error else { assert false; return }
+    assert problem5.code == "invalid_transition"
+}
+
+test "bestell_call two-pass buffer returns the full response" {
+    assert abi_version() == 1
+    let request = std.bytes.of_str(r#"{"op":"next_number","numbers":["8","9"]}"#)
+    let empty: [u8; 0] = []
+    let needed = call(request, mut empty)
+    assert needed > 0
+    let buffer: [u8; 512] = [0; 512]
+    let written = call(request, mut buffer)
+    assert written == needed && written <= 512
+    let payload = std.text.from_utf8_slice(buffer[0..written])?
+    let response = std.json.decode<Response>(payload)?
+    assert response.ok && response.number == .Some("10")
+    let smaller: [u8; 4] = [0; 4]
+    let truncated_reported = call(request, mut smaller)
+    assert truncated_reported == needed
+}
+
+test "bestell_call reports invalid UTF-8 without trapping" {
+    let invalid: [u8; 2] = [0xff, 0xfe]
+    let empty: [u8; 0] = []
+    let needed = call(invalid, mut empty)
+    assert needed > 0
+    let buffer: [u8; 512] = [0; 512]
+    let written = call(invalid, mut buffer)
+    assert written == needed
+    let payload = std.text.from_utf8_slice(buffer[0..written])?
+    let response = std.json.decode<Response>(payload)?
+    assert !response.ok
+    let .Some(problem) = response.error else { assert false; return }
+    assert problem.code == "invalid_request"
+}

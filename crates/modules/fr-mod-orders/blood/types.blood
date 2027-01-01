@@ -1,0 +1,153 @@
+﻿/// Wire and domain types shared by the Bestellungen core.
+namespace bestell_core
+
+const MAX_ABS_CENTS: i64 = 1_000_000_000_000
+const MAX_TITLE_BYTES: u64 = 500
+const MAX_SHORT_BYTES: u64 = 200
+const MAX_LONG_BYTES: u64 = 4000
+const MAX_QUANTITY: f64 = 1_000_000_000.0
+
+/// Lifecycle state derived from the order's date columns.
+@derive(std.Json, Eq, Copy)
+pub enum OrderStatus {
+    Open,
+    Approved,
+    Rejected,
+    Ordered,
+    Paid,
+    Received,
+}
+
+/// A purchase order, mirroring the Finance_Programm `bestellungen` table.
+/// Money values are integer cents; dates are ISO `YYYY-MM-DD` strings.
+@derive(std.Json)
+pub struct Order {
+    pub id: Option<str> = .None,
+    pub status: OrderStatus = OrderStatus.Open,
+    pub number: Option<str> = .None,
+    pub legacy_number: Option<str> = .None,
+    pub created_date: Option<str> = .None,
+    pub creator: Option<str> = .None,
+    pub title: str,
+    pub quantity: Option<f64> = .None,
+    pub link: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub estimated_cost_cents: Option<i64> = .None,
+    pub resort_id: Option<str> = .None,
+    pub resort_name: Option<str> = .None,
+    pub approved_date: Option<str> = .None,
+    pub approver: Option<str> = .None,
+    pub note: Option<str> = .None,
+    pub ordered_date: Option<str> = .None,
+    pub orderer: Option<str> = .None,
+    pub order_type: Option<str> = .None,
+    pub invoice_received: Option<str> = .None,
+    pub paid_date: Option<str> = .None,
+    pub payer: Option<str> = .None,
+    pub amount_cents: Option<i64> = .None,
+    pub account_id: Option<str> = .None,
+    pub account_name: Option<str> = .None,
+    pub received_date: Option<str> = .None,
+    pub recipient: Option<str> = .None,
+    pub storage_location: Option<str> = .None,
+    pub rejected_date: Option<str> = .None,
+    pub rejection_reason: Option<str> = .None,
+    pub iban: Option<str> = .None,
+    pub payment_reference: Option<str> = .None,
+    pub invoice_number: Option<str> = .None,
+    pub company_name: Option<str> = .None,
+}
+
+/// A reusable order template (`standard_bestellungen`).
+@derive(std.Json)
+pub struct StandardOrder {
+    pub id: Option<str> = .None,
+    pub title: str,
+    pub quantity: Option<f64> = .None,
+    pub link: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub estimated_cost_cents: Option<i64> = .None,
+    pub resort_id: Option<str> = .None,
+    pub order_type: Option<str> = .None,
+}
+
+/// Budget bucket (`resorts`).
+@derive(std.Json)
+pub struct ResortInput {
+    pub id: str,
+    pub name: str,
+    pub budget_cents: i64 = 0,
+}
+
+/// Bank/team account (`konten`).
+@derive(std.Json)
+pub struct AccountInput {
+    pub id: str,
+    pub name: str,
+    pub balance_cents: i64 = 0,
+}
+
+/// Aggregated budget view for one resort.
+@derive(std.Json)
+pub struct ResortSummary {
+    pub id: str,
+    pub name: str,
+    pub budget_cents: i64,
+    pub spent_cents: i64,
+    pub projected_cents: i64,
+    pub remaining_cents: i64,
+    pub projected_remaining_cents: i64,
+}
+
+/// Aggregated balance view for one account.
+@derive(std.Json)
+pub struct AccountSummary {
+    pub id: str,
+    pub name: str,
+    pub balance_cents: i64,
+    pub spent_cents: i64,
+    pub available_cents: i64,
+}
+
+/// Order counts per derived status.
+@derive(std.Json, Copy)
+pub struct StatusCounts {
+    pub open: u64 = 0,
+    pub approved: u64 = 0,
+    pub rejected: u64 = 0,
+    pub ordered: u64 = 0,
+    pub paid: u64 = 0,
+    pub received: u64 = 0,
+    pub total: u64 = 0,
+}
+
+/// Dashboard and budget summary returned by the `summarize` operation.
+@derive(std.Json)
+pub struct Summary {
+    pub counts: StatusCounts,
+    pub resorts: Vec<ResortSummary>,
+    pub accounts: Vec<AccountSummary>,
+    pub total_estimated_cost_cents: i64 = 0,
+    pub total_actual_amount_cents: i64 = 0,
+}
+
+/// Structured validation or lifecycle error returned to the Rust adapter.
+@derive(std.Json)
+pub struct Problem {
+    pub code: str,
+    pub message: str,
+    pub field: Option<str> = .None,
+}
+
+/// Uniform JSON response envelope for every operation.
+@derive(std.Json)
+pub struct Response {
+    pub ok: bool = false,
+    pub error: Option<Problem> = .None,
+    pub order: Option<Order> = .None,
+    pub template: Option<StandardOrder> = .None,
+    pub number: Option<str> = .None,
+    pub summary: Option<Summary> = .None,
+    pub csv: Option<str> = .None,
+}
+
