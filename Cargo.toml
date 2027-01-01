@@ -12,6 +12,7 @@ members = [
   "crates/modules/fr-mod-files",
   "crates/modules/fr-mod-docs",
   "crates/modules/fr-mod-finance",
+  "crates/modules/fr-mod-orders",
   "crates/modules/fr-mod-automation",
   "crates/modules/fr-mod-talk",
   "crates/modules/fr-mod-slicer",
@@ -72,6 +73,7 @@ fr-slicer = { path = "crates/fr-slicer" }
 fr-mod-files = { path = "crates/modules/fr-mod-files" }
 fr-mod-docs = { path = "crates/modules/fr-mod-docs" }
 fr-mod-finance = { path = "crates/modules/fr-mod-finance" }
+fr-mod-orders = { path = "crates/modules/fr-mod-orders" }
 fr-mod-automation = { path = "crates/modules/fr-mod-automation" }
 fr-mod-talk = { path = "crates/modules/fr-mod-talk" }
 fr-mod-slicer = { path = "crates/modules/fr-mod-slicer" }

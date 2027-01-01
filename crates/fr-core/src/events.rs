@@ -42,6 +42,10 @@ pub enum AppEvent {
         entry_id: String,
         timestamp: DateTime<Utc>,
     },
+    OrderChanged {
+        order_id: String,
+        timestamp: DateTime<Utc>,
+    },
 }
 
 /// Lightweight in-process broadcast bus for decoupled module communication.

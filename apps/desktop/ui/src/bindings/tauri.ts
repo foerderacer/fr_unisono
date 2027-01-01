@@ -64,6 +64,22 @@ export const commands = {
 	getFinanceSummary: (options?: InvokeOptions) => __TAURI_INVOKE<FinanceCurrencySummary[]>("get_finance_summary", undefined, options),
 	exportFinanceCsv: (options?: InvokeOptions) => __TAURI_INVOKE<string>("export_finance_csv", undefined, options),
 	setFinanceFolder: (folderPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("set_finance_folder", { folderPath }, options),
+	listOrders: (options?: InvokeOptions) => __TAURI_INVOKE<Order_Serialize[]>("list_orders", undefined, options),
+	getOrder: (orderId: string, options?: InvokeOptions) => __TAURI_INVOKE<Order_Serialize>("get_order", { orderId }, options),
+	upsertOrder: (input: UpsertOrderRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Order_Serialize>("upsert_order", { input }, options),
+	deleteOrder: (orderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_order", { orderId }, options),
+	transitionOrder: (orderId: string, input: TransitionOrderRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Order_Serialize>("transition_order", { orderId, input }, options),
+	getOrdersSummary: (options?: InvokeOptions) => __TAURI_INVOKE<OrdersSummary>("get_orders_summary", undefined, options),
+	exportOrdersCsv: (options?: InvokeOptions) => __TAURI_INVOKE<string>("export_orders_csv", undefined, options),
+	listResorts: (options?: InvokeOptions) => __TAURI_INVOKE<Resort[]>("list_resorts", undefined, options),
+	upsertResort: (input: UpsertResortRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Resort>("upsert_resort", { input }, options),
+	deleteResort: (resortId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_resort", { resortId }, options),
+	listAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<Account[]>("list_accounts", undefined, options),
+	upsertAccount: (input: UpsertAccountRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Account>("upsert_account", { input }, options),
+	deleteAccount: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_account", { accountId }, options),
+	listStandardOrders: (options?: InvokeOptions) => __TAURI_INVOKE<StandardOrder_Serialize[]>("list_standard_orders", undefined, options),
+	upsertStandardOrder: (input: UpsertStandardOrderRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<StandardOrder_Serialize>("upsert_standard_order", { input }, options),
+	deleteStandardOrder: (standardOrderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_standard_order", { standardOrderId }, options),
 	checkForAppUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<AppUpdateCheckResult_Serialize>("check_for_app_update", undefined, options),
 	getUpdateSafetyStatus: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateSafetyStatus>("get_update_safety_status", undefined, options),
 	skipAppUpdate: (version: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceOverview_Serialize>("skip_app_update", { version }, options),
@@ -127,6 +143,22 @@ export const commands = {
 };
 
 /* Types */
+/**  Bank/team account (`konten` in Finance_Programm). */
+export type Account = {
+	id: string,
+	name: string,
+	balanceCents: number | null,
+};
+
+/**  Balance view for one account. */
+export type AccountSummary = {
+	id: string,
+	name: string,
+	balanceCents: number | null,
+	spentCents: number | null,
+	availableCents: number | null,
+};
+
 /**  Persisted application configuration (never contains secrets or passwords). */
 export type AppConfig = AppConfig_Serialize | AppConfig_Deserialize;
 
@@ -743,6 +775,104 @@ export type NotebookNode_Serialize = {
 	size: number | null,
 };
 
+/**  A purchase order row with joined resort/account display names. */
+export type Order = Order_Serialize | Order_Deserialize;
+
+/**  Lifecycle actions accepted by [`crate::OrdersStore::transition_order`]. */
+export type OrderAction = "approve" | "reject" | "markOrdered" | "markPaid" | "markReceived";
+
+/**  Derived lifecycle status matching the legacy Finance_Programm precedence. */
+export type OrderStatus = "open" | "approved" | "rejected" | "ordered" | "paid" | "received";
+
+/**  A purchase order row with joined resort/account display names. */
+export type Order_Deserialize = {
+	id: string,
+	status: OrderStatus,
+	number?: string | null,
+	legacyNumber?: string | null,
+	createdDate?: string | null,
+	creator?: string | null,
+	title: string,
+	quantity?: number | null,
+	link?: string | null,
+	description?: string | null,
+	estimatedCostCents?: number | null,
+	resortId?: string | null,
+	resortName?: string | null,
+	approvedDate?: string | null,
+	approver?: string | null,
+	note?: string | null,
+	orderedDate?: string | null,
+	orderer?: string | null,
+	orderType?: string | null,
+	invoiceReceived?: string | null,
+	paidDate?: string | null,
+	payer?: string | null,
+	amountCents?: number | null,
+	accountId?: string | null,
+	accountName?: string | null,
+	receivedDate?: string | null,
+	recipient?: string | null,
+	storageLocation?: string | null,
+	rejectedDate?: string | null,
+	rejectionReason?: string | null,
+	iban?: string | null,
+	paymentReference?: string | null,
+	invoiceNumber?: string | null,
+	companyName?: string | null,
+	createdAt: string,
+	updatedAt: string,
+};
+
+/**  A purchase order row with joined resort/account display names. */
+export type Order_Serialize = {
+	id: string,
+	status: OrderStatus,
+	number: string | null,
+	legacyNumber: string | null,
+	createdDate: string | null,
+	creator: string | null,
+	title: string,
+	quantity: number | null,
+	link: string | null,
+	description: string | null,
+	estimatedCostCents: number | null,
+	resortId: string | null,
+	resortName: string | null,
+	approvedDate: string | null,
+	approver: string | null,
+	note: string | null,
+	orderedDate: string | null,
+	orderer: string | null,
+	orderType: string | null,
+	invoiceReceived: string | null,
+	paidDate: string | null,
+	payer: string | null,
+	amountCents: number | null,
+	accountId: string | null,
+	accountName: string | null,
+	receivedDate: string | null,
+	recipient: string | null,
+	storageLocation: string | null,
+	rejectedDate: string | null,
+	rejectionReason: string | null,
+	iban: string | null,
+	paymentReference: string | null,
+	invoiceNumber: string | null,
+	companyName: string | null,
+	createdAt: string,
+	updatedAt: string,
+};
+
+/**  Dashboard and budget summary computed by the Blood core. */
+export type OrdersSummary = {
+	counts: StatusCounts,
+	resorts: ResortSummary[],
+	accounts: AccountSummary[],
+	totalEstimatedCostCents: number | null,
+	totalActualAmountCents: number | null,
+};
+
 /**  A mutating MCP tool call awaiting explicit Allow/Deny confirmation from the desktop user. */
 export type PendingWriteApproval = {
 	id: string,
@@ -792,6 +922,24 @@ export type RecentDoc = {
 	path: CloudPath,
 	name: string,
 	lastOpenedAt: string,
+};
+
+/**  Budget bucket (`resorts` in Finance_Programm). */
+export type Resort = {
+	id: string,
+	name: string,
+	budgetCents: number | null,
+};
+
+/**  Budget view for one resort. */
+export type ResortSummary = {
+	id: string,
+	name: string,
+	budgetCents: number | null,
+	spentCents: number | null,
+	projectedCents: number | null,
+	remainingCents: number | null,
+	projectedRemainingCents: number | null,
 };
 
 /**  Headline structural preset controlling walls, infill, and shell thickness. */
@@ -1018,6 +1166,33 @@ export type SolidWorksPreview_Serialize = {
 	streamCount: number,
 };
 
+/**  Reusable order template (`standard_bestellungen`). */
+export type StandardOrder = StandardOrder_Serialize | StandardOrder_Deserialize;
+
+/**  Reusable order template (`standard_bestellungen`). */
+export type StandardOrder_Deserialize = {
+	id: string,
+	title: string,
+	quantity?: number | null,
+	link?: string | null,
+	description?: string | null,
+	estimatedCostCents?: number | null,
+	resortId?: string | null,
+	orderType?: string | null,
+};
+
+/**  Reusable order template (`standard_bestellungen`). */
+export type StandardOrder_Serialize = {
+	id: string,
+	title: string,
+	quantity: number | null,
+	link: string | null,
+	description: string | null,
+	estimatedCostCents: number | null,
+	resortId: string | null,
+	orderType: string | null,
+};
+
 export type StartSliceJobRequest = StartSliceJobRequest_Serialize | StartSliceJobRequest_Deserialize;
 
 export type StartSliceJobRequest_Deserialize = {
@@ -1042,6 +1217,17 @@ export type StartSliceJobRequest_Serialize = {
 	quality: QualityPreset,
 	overrides: SliceOverrides_Serialize,
 	saveToCloudFolder: string | null,
+};
+
+/**  Order counts per derived status. */
+export type StatusCounts = {
+	open: number,
+	approved: number,
+	rejected: number,
+	ordered: number,
+	paid: number,
+	received: number,
+	total: number,
 };
 
 /**  Feature-detected Nextcloud Talk (`spreed`) server capabilities from `/ocs/v1.php/cloud/capabilities`. */
@@ -1210,6 +1396,41 @@ export type TalkRoomsPage_Serialize = {
 	fromCache: boolean,
 };
 
+/**  Request payload for one lifecycle transition. */
+export type TransitionOrderRequest = TransitionOrderRequest_Serialize | TransitionOrderRequest_Deserialize;
+
+/**  Request payload for one lifecycle transition. */
+export type TransitionOrderRequest_Deserialize = {
+	action: OrderAction,
+	actor?: string | null,
+	date?: string | null,
+	reason?: string | null,
+	orderType?: string | null,
+	amountCents?: number | null,
+	iban?: string | null,
+	paymentReference?: string | null,
+	invoiceNumber?: string | null,
+	companyName?: string | null,
+	accountId?: string | null,
+	storageLocation?: string | null,
+};
+
+/**  Request payload for one lifecycle transition. */
+export type TransitionOrderRequest_Serialize = {
+	action: OrderAction,
+	actor: string | null,
+	date: string | null,
+	reason: string | null,
+	orderType: string | null,
+	amountCents: number | null,
+	iban: string | null,
+	paymentReference: string | null,
+	invoiceNumber: string | null,
+	companyName: string | null,
+	accountId: string | null,
+	storageLocation: string | null,
+};
+
 export type UpdateSafetyStatus = {
 	safeToRestart: boolean,
 	pendingDraftsCount: number,
@@ -1242,6 +1463,23 @@ export type UpdateSettingsRequest_Serialize = {
 	cacheLimitMb: number,
 	mcpServerEnabled: boolean,
 	theme: string,
+};
+
+/**  Request payload for creating or updating an account balance. */
+export type UpsertAccountRequest = UpsertAccountRequest_Serialize | UpsertAccountRequest_Deserialize;
+
+/**  Request payload for creating or updating an account balance. */
+export type UpsertAccountRequest_Deserialize = {
+	id?: string | null,
+	name: string,
+	balanceCents: number | null,
+};
+
+/**  Request payload for creating or updating an account balance. */
+export type UpsertAccountRequest_Serialize = {
+	id: string | null,
+	name: string,
+	balanceCents: number | null,
 };
 
 /**  Request payload for creating or updating a [`FinanceEntry`]. */
@@ -1294,6 +1532,123 @@ export type UpsertFormulaRequest_Serialize = {
 	category: string,
 	latex: string,
 	description: string,
+};
+
+/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+export type UpsertOrderRequest = UpsertOrderRequest_Serialize | UpsertOrderRequest_Deserialize;
+
+/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+export type UpsertOrderRequest_Deserialize = {
+	id?: string | null,
+	number?: string | null,
+	legacyNumber?: string | null,
+	createdDate?: string | null,
+	creator?: string | null,
+	title: string,
+	quantity?: number | null,
+	link?: string | null,
+	description?: string | null,
+	estimatedCostCents?: number | null,
+	resortId?: string | null,
+	approvedDate?: string | null,
+	approver?: string | null,
+	note?: string | null,
+	orderedDate?: string | null,
+	orderer?: string | null,
+	orderType?: string | null,
+	invoiceReceived?: string | null,
+	paidDate?: string | null,
+	payer?: string | null,
+	amountCents?: number | null,
+	accountId?: string | null,
+	receivedDate?: string | null,
+	recipient?: string | null,
+	storageLocation?: string | null,
+	rejectedDate?: string | null,
+	rejectionReason?: string | null,
+	iban?: string | null,
+	paymentReference?: string | null,
+	invoiceNumber?: string | null,
+	companyName?: string | null,
+};
+
+/**  Request payload for creating (no `id`) or updating (with `id`) an order. */
+export type UpsertOrderRequest_Serialize = {
+	id: string | null,
+	number: string | null,
+	legacyNumber: string | null,
+	createdDate: string | null,
+	creator: string | null,
+	title: string,
+	quantity: number | null,
+	link: string | null,
+	description: string | null,
+	estimatedCostCents: number | null,
+	resortId: string | null,
+	approvedDate: string | null,
+	approver: string | null,
+	note: string | null,
+	orderedDate: string | null,
+	orderer: string | null,
+	orderType: string | null,
+	invoiceReceived: string | null,
+	paidDate: string | null,
+	payer: string | null,
+	amountCents: number | null,
+	accountId: string | null,
+	receivedDate: string | null,
+	recipient: string | null,
+	storageLocation: string | null,
+	rejectedDate: string | null,
+	rejectionReason: string | null,
+	iban: string | null,
+	paymentReference: string | null,
+	invoiceNumber: string | null,
+	companyName: string | null,
+};
+
+/**  Request payload for creating or updating a resort budget. */
+export type UpsertResortRequest = UpsertResortRequest_Serialize | UpsertResortRequest_Deserialize;
+
+/**  Request payload for creating or updating a resort budget. */
+export type UpsertResortRequest_Deserialize = {
+	id?: string | null,
+	name: string,
+	budgetCents: number | null,
+};
+
+/**  Request payload for creating or updating a resort budget. */
+export type UpsertResortRequest_Serialize = {
+	id: string | null,
+	name: string,
+	budgetCents: number | null,
+};
+
+/**  Request payload for creating or updating a standard-order template. */
+export type UpsertStandardOrderRequest = UpsertStandardOrderRequest_Serialize | UpsertStandardOrderRequest_Deserialize;
+
+/**  Request payload for creating or updating a standard-order template. */
+export type UpsertStandardOrderRequest_Deserialize = {
+	id?: string | null,
+	title: string,
+	quantity?: number | null,
+	link?: string | null,
+	description?: string | null,
+	estimatedCostCents?: number | null,
+	resortId?: string | null,
+	orderType?: string | null,
+};
+
+/**  Request payload for creating or updating a standard-order template. */
+export type UpsertStandardOrderRequest_Serialize = {
+	id: string | null,
+	title: string,
+	quantity: number | null,
+	link: string | null,
+	description: string | null,
+	estimatedCostCents: number | null,
+	resortId: string | null,
+	orderType: string | null,
 };
 
 /**  Account profile and storage quota fetched from Nextcloud OCS `/ocs/v2.php/cloud/user`. */

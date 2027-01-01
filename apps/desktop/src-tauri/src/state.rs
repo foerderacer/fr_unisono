@@ -10,6 +10,7 @@ use fr_mod_automation::{AutomationModule, register_automation_tools};
 use fr_mod_docs::{DocsModule, DocsStore, register_docs_tools};
 use fr_mod_files::FilesModule;
 use fr_mod_finance::{FinanceLedger, FinanceModule, register_finance_tools};
+use fr_mod_orders::{OrdersModule, OrdersStore, register_orders_tools};
 use fr_mod_slicer::{SlicerModule, register_slicer_tools};
 use fr_mod_talk::{TalkModule, register_talk_tools};
 use fr_nextcloud::{
@@ -45,6 +46,7 @@ pub struct AppState {
     pub workflow_runner: Arc<WorkflowRunner>,
     pub docs_store: Option<Arc<DocsStore>>,
     pub finance_ledger: Arc<FinanceLedger>,
+    pub orders_store: Arc<OrdersStore>,
     pub talk_cache: Arc<TalkCacheStore>,
     pub talk_capabilities: Mutex<Option<TalkCapabilities>>,
     pub talk_poll_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -103,6 +105,7 @@ impl AppState {
         modules.register(TalkModule);
         modules.register(SlicerModule);
         modules.register(FinanceModule);
+        modules.register(OrdersModule);
         modules.register(AutomationModule);
         modules.register(McpModule);
 
@@ -230,6 +233,37 @@ impl AppState {
             }),
         );
 
+        let orders_db = OrdersStore::default_db_path()
+            .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-orders.sqlite"));
+        let orders_store = Arc::new(match OrdersStore::open(&orders_db) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!("Falling back to temp Orders store: {err}");
+                if startup_error.is_none() {
+                    startup_error = Some(UserFacingError {
+                        code: "orders_db_load_error".into(),
+                        title: "Orders database couldn't be opened".into(),
+                        message: "We started with a temporary Orders database without overwriting your existing database file.".into(),
+                        recovery_hint: Some("Check permissions or disk space in your app data folder, then restart FR Unisono.".into()),
+                        technical_details: Some(format!("{err} (path: {})", orders_db.display())),
+                    });
+                }
+                OrdersStore::open(std::env::temp_dir().join("fr-unisono-orders-fallback.sqlite"))
+                    .expect("fallback orders store")
+            }
+        });
+        let creds_for_orders = active_credentials.clone();
+        register_orders_tools(
+            &mcp_registry,
+            orders_store.clone(),
+            Arc::new(move || {
+                creds_for_orders.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .map(|c| format!("{}|{}", c.server_url, c.login_name))
+                })
+            }),
+        );
+
         let talk_db = TalkCacheStore::default_db_path()
             .unwrap_or_else(|_| std::env::temp_dir().join("fr-unisono-talk.sqlite"));
         let talk_cache = Arc::new(match TalkCacheStore::open(&talk_db) {
@@ -307,6 +341,7 @@ impl AppState {
             workflow_runner,
             docs_store,
             finance_ledger,
+            orders_store,
             talk_cache,
             talk_capabilities: Mutex::new(None),
             talk_poll_handle: Mutex::new(None),
