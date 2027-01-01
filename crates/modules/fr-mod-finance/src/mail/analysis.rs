@@ -20,6 +20,7 @@ const MAX_CACHE_BYTES: usize = 20 * 1024 * 1024;
 
 struct Pending {
     id: String,
+    mailbox: String,
     message_id: String,
     attachment_id: Option<String>,
     sender: String,
@@ -239,7 +240,7 @@ impl FinanceLedger {
             "INSERT INTO finance_candidates
             (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-            ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
+            ON CONFLICT DO NOTHING",
             params![
                 Uuid::new_v4().to_string(),
                 scope,
@@ -298,7 +299,7 @@ impl FinanceLedger {
         let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = db
             .prepare(
-                "SELECT id,message_id,attachment_id,sender,subject,received,coalesce(body,''),
+                "SELECT id,mailbox,message_id,attachment_id,sender,subject,received,coalesce(body,''),
                         coalesce(attachments_json,'')
                  FROM finance_candidates
                  WHERE scope=?1 AND mailbox=?2 AND decision IS NULL
@@ -313,13 +314,14 @@ impl FinanceLedger {
             .query_map(params![scope, mailbox, limit as i64], |r| {
                 Ok(Pending {
                     id: r.get(0)?,
-                    message_id: r.get(1)?,
-                    attachment_id: r.get(2)?,
-                    sender: r.get(3)?,
-                    subject: r.get(4)?,
-                    received: r.get(5)?,
-                    body: r.get(6)?,
-                    attachments_json: r.get(7)?,
+                    mailbox: r.get(1)?,
+                    message_id: r.get(2)?,
+                    attachment_id: r.get(3)?,
+                    sender: r.get(4)?,
+                    subject: r.get(5)?,
+                    received: r.get(6)?,
+                    body: r.get(7)?,
+                    attachments_json: r.get(8)?,
                 })
             })
             .map_err(sqlite_err)?;
@@ -480,27 +482,25 @@ impl FinanceLedger {
         let fingerprint = bytes
             .as_ref()
             .map(|(_, data)| format!("{:x}", Sha256::digest(data)));
-        if let Some(fp) = &fingerprint
-            && history.fingerprints.contains(fp)
-            && !self
-                .conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        if let Some(fp) = &fingerprint {
+            let db = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let other: i64 = db
                 .query_row(
-                    "SELECT count(*) FROM finance_candidates WHERE id=?1 AND fingerprint=?2",
-                    params![item.id, fp],
-                    |r| r.get::<_, i64>(0),
+                    "SELECT count(*) FROM finance_candidates
+                     WHERE scope=?1 AND mailbox=?2 AND fingerprint=?3 AND id!=?4",
+                    params![scope, item.mailbox, fp, item.id],
+                    |r| r.get(0),
                 )
-                .unwrap_or(0)
-                == 0
-        {
-            assessment.auto_add = false;
-            assessment.summary = "Review required · duplicate attachment".into();
-            assessment.checks.push(InvoiceCheck {
-                name: "Duplicate check".into(),
-                status: CheckStatus::Warning,
-                detail: "This exact document was already processed.".into(),
-            });
+                .unwrap_or(0);
+            if other > 0 {
+                assessment.auto_add = false;
+                assessment.summary = "Review required · duplicate attachment".into();
+                assessment.checks.push(InvoiceCheck {
+                    name: "Duplicate check".into(),
+                    status: CheckStatus::Warning,
+                    detail: "This exact document was already processed.".into(),
+                });
+            }
         }
 
         let (attachment_path, attachment_name) = match (&bytes, chosen) {
@@ -920,10 +920,9 @@ fn pending_entry_request(item: &Pending, fields: &InvoiceFields) -> UpsertFinanc
         vendor,
         description: description.chars().take(2000).collect(),
         category: "General".into(),
-        amount_cents: fields.due_payable_cents.unwrap_or_else(|| {
-            fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)
-                + fields.payable_rounding_cents.unwrap_or(0)
-        }),
+        amount_cents: fields
+            .due_payable_cents
+            .unwrap_or_else(|| fields.gross_cents.unwrap_or(0) - fields.prepaid_cents.unwrap_or(0)),
         currency: fields.currency.clone().unwrap_or_else(|| "EUR".into()),
         entry_date: date,
         status: FinanceEntryStatus::Pending,
@@ -1266,6 +1265,7 @@ Gesamtbetrag: 119.00 EUR";
     fn builds_pending_entry_from_extracted_fields() {
         let item = Pending {
             id: "c1".into(),
+            mailbox: "box".into(),
             message_id: String::new(),
             attachment_id: None,
             sender: "billing@example.org".into(),

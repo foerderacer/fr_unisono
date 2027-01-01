@@ -216,14 +216,14 @@ export function FinanceView({
     setFolderInput(financeFolder);
   }, [financeFolder]);
 
-  const loadLedger = useCallback(async () => {
+  const loadLedger = useCallback(async (silent = false) => {
     if (!isNextcloudConnected) {
       setEntries([]);
       setSummaries([]);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const [list, summary] = await Promise.all([
         listFinanceEntries(),
@@ -234,7 +234,7 @@ export function FinanceView({
     } catch (err) {
       setError(toUserFacingError(err));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [isNextcloudConnected]);
 
@@ -255,7 +255,7 @@ export function FinanceView({
     void loadLedger();
     if (!isTauri()) return;
     // Auto-verified invoices are written by the background worker; refresh periodically.
-    const timer = window.setInterval(() => void loadLedger(), 10_000);
+    const timer = window.setInterval(() => void loadLedger(true), 10_000);
     return () => window.clearInterval(timer);
   }, [loadLedger]);
 

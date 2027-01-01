@@ -217,40 +217,59 @@ fn limit(text: &str, max: usize) -> String {
 
 /// Jev classifies document type and recipient only; strip bank account numbers.
 fn redact_ibans(text: &str) -> String {
-    let Ok(re) = regex::Regex::new(r"(?i)[A-Z]{2}\d{2}[A-Z0-9]{11,30}") else {
+    let Ok(prefix) = regex::Regex::new(r"(?i)[A-Z]{2}\d{2}") else {
         return text.to_owned();
     };
     let mut compact = String::new();
-    let mut indices = Vec::with_capacity(text.len() + 1);
+    let mut byte_indices = Vec::with_capacity(text.len() + 1);
     for (idx, c) in text.char_indices() {
         if !c.is_whitespace() {
             compact.push(c);
-            indices.push(idx);
+            byte_indices.push(idx);
         }
     }
-    indices.push(text.len());
+    byte_indices.push(text.len());
     let mut out = String::new();
     let mut last = 0;
-    for m in re.find_iter(&compact) {
-        let start = indices[m.start()];
-        let end = indices[m.end()];
+    for m in prefix.find_iter(&compact) {
+        let start = m.start();
         if start < last {
             continue;
         }
-        let before_ok = text[..start]
+        let before_ok = text[..byte_indices[start]]
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if !before_ok || !after_ok {
+        if !before_ok {
             continue;
         }
-        out.push_str(&text[last..start]);
-        out.push_str("[IBAN]");
-        last = end;
+        // Choose the longest valid IBAN length whose end lands on a word boundary
+        // in the original text so trailing prose is never swallowed.
+        let mut matched = None;
+        for len in (11..=30).rev() {
+            let end = start + 2 + 2 + len;
+            if end > compact.len()
+                || !compact[start + 4..end]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let text_end = byte_indices[end];
+            let after_ok = text[text_end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if after_ok {
+                matched = Some((byte_indices[start], text_end));
+                break;
+            }
+        }
+        if let Some((s, e)) = matched {
+            out.push_str(&text[last..s]);
+            out.push_str("[IBAN]");
+            last = e;
+        }
     }
     out.push_str(&text[last..]);
     out
@@ -295,13 +314,26 @@ mod tests {
         );
         assert!(state.contains("[IBAN]"));
 
+        let unicode = state_text(
+            &super::super::document::InvoiceFields::default(),
+            "Gr??e f?r F?rdeRacer",
+            "vendor@example.org",
+            "Rechnung mit de89 3704 0044 0532 0130 00 und weiteren Angaben",
+            "",
+        );
+        assert!(
+            !unicode
+                .to_ascii_lowercase()
+                .contains("de89370400440532013000")
+        );
+
         let fields = super::super::document::InvoiceFields {
             vendor: Some("de89 3704 0044 0532 0130 00 GmbH".into()),
             ..Default::default()
         };
         let state = state_text(
             &fields,
-            "de89 3704 0044 0532 0130 00",
+            "Gr??e: de89 3704 0044 0532 0130 00 GmbH",
             "de89 3704 0044 0532 0130 00",
             "",
             "",

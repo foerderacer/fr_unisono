@@ -167,8 +167,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS finance_candidates (
             id TEXT PRIMARY KEY, scope TEXT NOT NULL, mailbox TEXT NOT NULL,
             message_id TEXT NOT NULL, attachment_id TEXT, sender TEXT NOT NULL, subject TEXT NOT NULL,
-            received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT,
-            UNIQUE(scope, mailbox, message_id, attachment_id)
+            received TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT
         );
         CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
         CREATE TABLE IF NOT EXISTS finance_mail_labels (
@@ -254,6 +253,33 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         )
         .map_err(sqlite_err)?;
     }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS finance_candidate_identity
+             ON finance_candidates(scope, mailbox, message_id, ifnull(attachment_id,''));",
+    )
+    .map_err(sqlite_err)?;
+    // Migrate the legacy single last_mailbox key to per-account keys.
+    let legacy_mailbox: Option<String> = conn
+        .query_row(
+            "SELECT value FROM finance_meta WHERE key='last_mailbox'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let scope: Option<String> = conn
+        .query_row("SELECT scope FROM finance_candidates LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .unwrap_or(None);
+    if let (Some(value), Some(scope)) = (legacy_mailbox, scope) {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO finance_meta(key,value) VALUES (?1,?2)",
+            params![format!("last_mailbox\0{scope}"), value],
+        );
+        let _ = conn.execute("DELETE FROM finance_meta WHERE key='last_mailbox'", []);
+    }
     // Rebuild older tables whose uniqueness excluded attachment_id so a single
     // message can carry multiple invoice candidates.
     let table_sql: Option<String> = conn
@@ -278,8 +304,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
                  analysis_state TEXT, analysis_json TEXT, attachment_id TEXT,
                  attachment_name TEXT, attachment_path TEXT, fingerprint TEXT,
                  body TEXT, attachments_json TEXT, auto_added INTEGER NOT NULL DEFAULT 0,
-                 invoice_identity TEXT, entry_id TEXT, analysis_next_try INTEGER,
-                 UNIQUE(scope, mailbox, message_id, attachment_id)
+                 invoice_identity TEXT, entry_id TEXT, analysis_next_try INTEGER
              );
              INSERT INTO finance_candidates SELECT * FROM finance_candidates_old;
              CREATE TABLE finance_mail_labels_new (
@@ -291,6 +316,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
              DROP TABLE finance_mail_labels;
              ALTER TABLE finance_mail_labels_new RENAME TO finance_mail_labels;
              DROP TABLE finance_candidates_old;
+             CREATE UNIQUE INDEX IF NOT EXISTS finance_candidate_identity
+                 ON finance_candidates(scope, mailbox, message_id, ifnull(attachment_id,''));
              CREATE INDEX IF NOT EXISTS finance_queue ON finance_candidates(scope, decision, received DESC);
              COMMIT;",
         )
@@ -703,7 +730,7 @@ impl FinanceLedger {
                         "INSERT INTO finance_candidates
                         (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-                        ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
+                        ON CONFLICT DO NOTHING",
                         params![
                             Uuid::new_v4().to_string(),
                             scope,
@@ -724,8 +751,8 @@ impl FinanceLedger {
                 tx.execute(
                     "INSERT INTO finance_candidates
                     (id,scope,mailbox,message_id,attachment_id,sender,subject,received,reason,body,attachments_json)
-                    VALUES (?1,?2,?3,?4,'',?5,?6,?7,?8,?9,?10)
-                    ON CONFLICT(scope,mailbox,message_id,attachment_id) DO NOTHING",
+                    VALUES (?1,?2,?3,?4,NULL,?5,?6,?7,?8,?9,?10)
+                    ON CONFLICT DO NOTHING",
                     params![
                         Uuid::new_v4().to_string(),
                         scope,
@@ -741,7 +768,16 @@ impl FinanceLedger {
                 )
                 .map_err(sqlite_err)?;
             }
-            if message.needs_content_check() {
+            if message.needs_content_check()
+                && !tx
+                    .query_row(
+                        "SELECT 1 FROM finance_candidates
+                         WHERE scope=?1 AND mailbox=?2 AND message_id=?3",
+                        params![scope, mailbox, message.id],
+                        |_| Ok(()),
+                    )
+                    .is_ok()
+            {
                 tx.execute(
                     "INSERT INTO finance_mail_staging
                     (id,scope,mailbox,message_id,sender,subject,received,body,attachments_json)

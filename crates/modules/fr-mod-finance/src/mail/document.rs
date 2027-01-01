@@ -386,10 +386,16 @@ fn from_xml(text: &str) -> InvoiceFields {
                     .find_map(|name| child_text(n, name))
             })
             .map(str::to_owned);
-        f.gross_cents =
+        let payable =
             child_text(root, "PayableAmount").and_then(cents_with_currency(&mut f.currency));
-        f.net_cents = child_text(root, "TaxExclusiveAmount").and_then(parse_cents);
-        f.vat_cents = child_text(root, "TaxAmount").and_then(parse_cents);
+        f.prepaid_cents = child_text(root, "PrepaidAmount").and_then(parse_xml_cents);
+        f.payable_rounding_cents =
+            child_text(root, "PayableRoundingAmount").and_then(parse_xml_cents);
+        let prepaid = f.prepaid_cents.unwrap_or(0);
+        f.gross_cents = payable.map(|p| p + prepaid);
+        f.due_payable_cents = payable;
+        f.net_cents = child_text(root, "TaxExclusiveAmount").and_then(parse_xml_cents);
+        f.vat_cents = child_text(root, "TaxAmount").and_then(parse_xml_cents);
         f.iban = root
             .descendants()
             .find(|n| local_name(*n) == "PayeeFinancialAccount")
@@ -434,16 +440,18 @@ fn from_xml(text: &str) -> InvoiceFields {
             child_text(root, "GrandTotalAmount").and_then(cents_with_currency(&mut f.currency));
         f.prepaid_cents = child_text(root, "TotalPrepaidAmount")
             .or_else(|| child_text(root, "PrepaidAmount"))
-            .and_then(parse_cents);
-        f.due_payable_cents = child_text(root, "DuePayableAmount").and_then(parse_cents);
-        f.payable_rounding_cents = child_text(root, "PayableRoundingAmount").and_then(parse_cents);
+            .and_then(parse_xml_cents);
+        f.due_payable_cents = child_text(root, "DuePayableAmount").and_then(parse_xml_cents);
+        f.payable_rounding_cents = child_text(root, "RoundingAmount")
+            .or_else(|| child_text(root, "PayableRoundingAmount"))
+            .and_then(parse_xml_cents);
         // Validate net + VAT against the declared grand total, not the balance
         // remaining after prepayment.
         f.gross_cents = gross;
         f.net_cents = child_text(root, "TaxBasisTotalAmount")
             .or_else(|| child_text(root, "NetTotalAmount"))
-            .and_then(parse_cents);
-        f.vat_cents = child_text(root, "TaxTotalAmount").and_then(parse_cents);
+            .and_then(parse_xml_cents);
+        f.vat_cents = child_text(root, "TaxTotalAmount").and_then(parse_xml_cents);
         f.iban = child_text(root, "IBANID")
             .or_else(|| {
                 root.descendants()
@@ -513,8 +521,35 @@ fn cents_with_currency<'a>(
                 .find(|part| part.len() == 3 && part.chars().all(|c| c.is_ascii_alphabetic()))
                 .map(|s| s.to_ascii_uppercase());
         }
-        parse_cents(raw)
+        parse_xml_cents(raw)
     }
+}
+
+/// EN 16931 XML decimal: optional sign/currency, digits with 0-2 decimals, no grouping separators.
+fn parse_xml_cents(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let negative = s.starts_with('-');
+    let s = s
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == '-')
+        .trim();
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if whole.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || frac.len() > 2
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let cents = format!("{frac}{}", "0".repeat(2 - frac.len()));
+    let total = whole
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(cents.parse::<i64>().ok()?)?;
+    Some(if negative { -total } else { total })
 }
 
 fn from_text(text: &str, body: &str, sender: &str) -> InvoiceFields {
@@ -796,7 +831,14 @@ fn find_amount_filtered(
                 continue;
             }
             let raw = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
-            if let Some(mut cents) = parse_cents(raw) {
+            let has_decimal = raw.contains([',', '.']);
+            let following = line[cap.get(0).unwrap().end()..].trim_start();
+            let iso = following.get(..3).unwrap_or_default().to_ascii_uppercase();
+            let currency_adjacent = cap.get(3).is_some()
+                && ["EUR", "USD", "GBP", "CHF", "DKK", "SEK", "NOK", "PLN"].contains(&iso.as_str());
+            if (has_decimal || currency_adjacent)
+                && let Some(mut cents) = parse_cents(raw)
+            {
                 if cap
                     .get(1)
                     .is_some_and(|m| m.as_str().trim_start().starts_with('-'))
@@ -985,8 +1027,17 @@ mod tests {
         assert_eq!(f.gross_cents, Some(23800));
         assert_eq!(f.prepaid_cents, Some(1000));
         assert_eq!(f.due_payable_cents, Some(22800));
-        assert_eq!(parse_cents("10"), Some(1000));
-        assert_eq!(parse_cents("228"), Some(22800));
+        assert_eq!(parse_xml_cents("10"), Some(1000));
+        assert_eq!(parse_xml_cents("228"), Some(22800));
+        assert_eq!(parse_xml_cents("10.5"), Some(1050));
+        let (f, _) = parse_attachment(
+            "invoice.pdf",
+            "application/pdf",
+            "Gesamtbetrag 2 Positionen: 238.00 EUR".as_bytes(),
+            "",
+            "sales@example.org",
+        );
+        assert_eq!(f.gross_cents, Some(23800));
     }
 
     #[test]
@@ -1049,6 +1100,39 @@ mod tests {
             !super::super::decision::assess(&f, &super::super::decision::History::default())
                 .auto_add
         );
+    }
+
+    #[test]
+    fn parses_ubl_prepayment_and_rounding() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">
+          <cbc:ID xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">RE-UB-1</cbc:ID>
+          <cac:LegalMonetaryTotal xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+            <cbc:TaxExclusiveAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">200</cbc:TaxExclusiveAmount>
+            <cbc:TaxAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">38</cbc:TaxAmount>
+            <cbc:PayableRoundingAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">0.5</cbc:PayableRoundingAmount>
+            <cbc:PrepaidAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">10</cbc:PrepaidAmount>
+            <cbc:PayableAmount xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" currencyID="EUR">228.5</cbc:PayableAmount>
+          </cac:LegalMonetaryTotal>
+        </Invoice>"#;
+        let (f, _) = parse_attachment("ubl.xml", "application/xml", xml.as_bytes(), "", "");
+        assert_eq!(f.net_cents, Some(20000));
+        assert_eq!(f.vat_cents, Some(3800));
+        assert_eq!(f.payable_rounding_cents, Some(50));
+        assert_eq!(f.prepaid_cents, Some(1000));
+        assert_eq!(f.due_payable_cents, Some(22850));
+        assert_eq!(f.gross_cents, Some(23850));
+        assert!(!f.currency_mismatch);
+        let checks =
+            super::super::decision::assess(&f, &super::super::decision::History::default()).checks;
+        for name in ["Math check", "Payable balance"] {
+            assert!(
+                checks.iter().any(|c| {
+                    c.name == name && c.status == super::super::review::CheckStatus::Pass
+                }),
+                "{name} missing or not passing: {checks:?}"
+            );
+        }
     }
 
     #[test]
